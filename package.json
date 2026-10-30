@@ -1,0 +1,17 @@
+{
+  "name": "replaice-team",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Replaice Team — HRMS by Replaice Technology Pvt Ltd",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev:api": "npm --workspace backend run start:dev",
+    "dev:web": "npm --workspace frontend run dev",
+    "seed": "npm --workspace backend run seed",
+    "build": "npm --workspace backend run build && npm --workspace frontend run build",
+    "typecheck": "npm --workspace backend run typecheck && npm --workspace frontend run typecheck"
+  }
+}

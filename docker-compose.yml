@@ -1,0 +1,23 @@
+version: "3.9"
+
+# Replaice Team HRMS — local development helpers.
+# The app is configured against MongoDB Atlas (see backend/.env), so nothing
+# here is required to run. This compose file gives you an offline MongoDB
+# for air-gapped development if you point MONGODB_URI at localhost:27017.
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: replaice-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mongo_data:

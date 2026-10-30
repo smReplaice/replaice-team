@@ -1,0 +1,94 @@
+import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { IsBoolean, IsDateString, IsOptional, IsString, MinLength } from 'class-validator';
+import { LeaveService } from './leave.service';
+import { AuthUser } from '../../common/constants';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
+
+class CreateRequestDto {
+  @IsString() leaveTypeId: string;
+  @IsDateString() startDate: string;
+  @IsDateString() endDate: string;
+  @IsOptional() @IsBoolean() halfDay?: boolean;
+  @IsString() @MinLength(5) reason: string;
+  @IsOptional() @IsString() attachmentKey?: string;
+  @IsOptional() @IsString() backupContactId?: string;
+}
+
+class DecideDto {
+  @IsBoolean() approve: boolean;
+  @IsOptional() @IsString() comment?: string;
+}
+
+@ApiTags('leave')
+@ApiBearerAuth()
+@Controller('leave')
+export class LeaveController {
+  constructor(private svc: LeaveService) {}
+
+  @Get('types')
+  types() {
+    return this.svc.listTypes();
+  }
+
+  @Post('types')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  createType(@Body() dto: Record<string, any>) {
+    return this.svc.createType(dto);
+  }
+
+  @Patch('types/:id')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  updateType(@Param('id') id: string, @Body() patch: Record<string, any>) {
+    return this.svc.updateType(id, patch);
+  }
+
+  @Get('balance')
+  balance(@CurrentUser() user: AuthUser) {
+    return this.svc.balance(user.employeeId);
+  }
+
+  @Get('balances')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  balances() {
+    return this.svc.allBalances();
+  }
+
+  @Get('requests')
+  requests(
+    @CurrentUser() user: AuthUser,
+    @Query('scope') scope: 'mine' | 'team' | 'all' = 'mine',
+    @Query('status') status?: string,
+  ) {
+    return this.svc.listRequests(user, scope, status);
+  }
+
+  @Post('requests')
+  create(@CurrentUser() user: AuthUser, @Body() dto: CreateRequestDto) {
+    return this.svc.createRequest(user, dto);
+  }
+
+  @Post('requests/:id/decision')
+  decide(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: DecideDto) {
+    return this.svc.decide(user, id, dto.approve, dto.comment);
+  }
+
+  @Post('requests/:id/cancel')
+  cancel(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.cancel(user, id);
+  }
+
+  @Post('admin/accrual')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  accrual(@CurrentUser() user: AuthUser, @Query('period') period?: string) {
+    const p = period || new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 7);
+    return this.svc.runAccrual(p, user.userId);
+  }
+
+  @Post('admin/carry-forward')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  carryForward(@Query('year') year?: string, @Query('max') max?: string) {
+    return this.svc.runCarryForward(Number(year || new Date().getUTCFullYear()), Number(max || 15));
+  }
+}
