@@ -47,6 +47,16 @@ export class AttendanceSession {
   @Prop({ default: false }) regularized: boolean;
   @Prop({ type: Object }) original?: SessionOriginal;
   @Prop() note?: string;
+  /** GPS geofencing validation evidence (office check-in). */
+  @Prop({ type: Object }) gpsEvidence?: {
+    officeId?: string;
+    distanceMeters?: number;
+    reportedAccuracy?: number;
+    withinGeofence?: boolean;
+    accuracyAdequate?: boolean;
+    reason?: string;
+    mode?: string;
+  };
 }
 export type AttendanceSessionDocument = HydratedDocument<AttendanceSession>;
 export const AttendanceSessionSchema = SchemaFactory.createForClass(AttendanceSession);

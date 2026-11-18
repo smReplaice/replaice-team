@@ -22,6 +22,7 @@ import { AuditService } from '../audit/audit.service';
 import { NotificationService } from '../notification/notification.service';
 import { AuthUser } from '../../common/constants';
 import { ipInAnyRange, normalizeIp, workingDaysBetween } from '../../common/utils';
+import { validateGeofence } from '../../common/geo.util';
 import { Model as MongooseModel } from 'mongoose';
 
 export function istDateKey(d: Date = new Date()): string {
@@ -66,7 +67,7 @@ export class AttendanceService {
     return true;
   }
 
-  async checkIn(user: AuthUser, body: { workMode: 'OFFICE' | 'WFH' | 'FIELD'; note?: string }, req: any) {
+  async checkIn(user: AuthUser, body: { workMode: 'OFFICE' | 'WFH' | 'FIELD'; note?: string; latitude?: number; longitude?: number; gpsAccuracy?: number }, req: any) {
     if (!user.employeeId) throw new ForbiddenException('No employee profile linked');
     const dateKey = istDateKey();
     const policy = await this.getPolicy();
@@ -81,18 +82,63 @@ export class AttendanceService {
       throw new BadRequestException('Attendance already recorded for today');
     }
 
-    // Server-side IP verification (spec §7.2) — never trust client-supplied IPs.
     const clientIp = normalizeIp(req?.ips?.[0] || req?.ip || '');
     const workMode = body.workMode || 'OFFICE';
+    const sessionEvidence: any = {};
 
+    // GPS Geofencing for OFFICE mode
     if (workMode === 'OFFICE') {
-      const officeRanges = (await this.org.allOfficeRanges()).flatMap((l) => l.ranges);
-      if (officeRanges.length > 0 && !ipInAnyRange(clientIp, officeRanges)) {
-        throw new BadRequestException(
-          `Check-in from OFFICE mode rejected: your network (${clientIp || 'unknown'}) is not an approved office IP range. Switch to WFH mode (requires an approved WFH request) or file a regularization afterwards.`,
+      const locations = await this.org.listLocations();
+      const geoOffice = locations.find((l: any) => l.geofenceEnabled && l.latitude && l.longitude);
+      if (geoOffice) {
+        const result = validateGeofence(
+          { latitude: body.latitude, longitude: body.longitude, accuracy: body.gpsAccuracy },
+          {
+            latitude: geoOffice.latitude,
+            longitude: geoOffice.longitude,
+            allowedRadiusMeters: geoOffice.allowedRadiusMeters,
+            accuracyThresholdMeters: geoOffice.accuracyThresholdMeters,
+          },
         );
+        // Store geofence evidence regardless of outcome
+        (sessionEvidence as any).gpsValidation = {
+          officeId: String(geoOffice._id),
+          distanceMeters: result.distanceMeters,
+          reportedAccuracy: body.gpsAccuracy ?? null,
+          withinGeofence: result.withinGeofence,
+          accuracyAdequate: result.accuracyAdequate,
+          reason: result.reason || 'OK',
+          mode: geoOffice.monitoringMode ? 'MONITORING' : 'ENFORCED',
+        };
+
+        if (!result.valid && !geoOffice.monitoringMode) {
+          if (result.reason === 'OUTSIDE_GEOFENCE') {
+            throw new BadRequestException(
+              'You do not appear to be at the office. Check-in is only available from the office. Please try again from the office, use WFH (requires approval), or contact HR for assistance.',
+            );
+          }
+          if (result.reason === 'POOR_GPS_ACCURACY') {
+            throw new BadRequestException(
+              'We could not determine your location accurately. Please try again near a window or outdoors, or contact HR for assistance.',
+            );
+          }
+          throw new BadRequestException(
+            'Unable to verify your location. Please enable location services and retry, or contact HR for regularization.',
+          );
+        }
+      }
+      // Legacy: fall back to IP check if no geofence is configured
+      else {
+        const officeRanges = (await this.org.allOfficeRanges()).flatMap((l) => l.ranges);
+        if (officeRanges.length > 0 && !ipInAnyRange(clientIp, officeRanges)) {
+          throw new BadRequestException(
+            `Location verification unavailable and network (${clientIp || 'unknown'}) is not an approved office range. Contact HR.`,
+          );
+        }
       }
     }
+
+    // WFH mode: require approved WFH request
     if (workMode === 'WFH' && policy.wfhRequiresApproval) {
       const approved = await this.wfhModel.findOne({
         employeeId: user.employeeId,
@@ -118,6 +164,7 @@ export class AttendanceService {
       lateMinutes,
       status,
       note: body.note,
+      ...(sessionEvidence.gpsValidation ? { gpsEvidence: sessionEvidence.gpsValidation } : {}),
     });
     await this.audit.log({
       actorId: user.userId,

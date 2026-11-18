@@ -127,6 +127,15 @@ export default function DirectoryPage() {
     enabled: !!historyFor,
   });
 
+  const inviteAll = useMutation({
+    mutationFn: () => api.post('/employees/invite-all').then((r) => r.data),
+    onSuccess: (d) => {
+      feedback.show(`Sent ${d.invited}/${d.total} invitations via email`);
+      queryClient.invalidateQueries();
+    },
+    onError: (e) => feedback.show(apiError(e), true),
+  });
+
   const invite = useMutation({
     mutationFn: (employeeId: string) => api.post(`/employees/${employeeId}/invite`).then((r) => r.data),
     onSuccess: (d) => {

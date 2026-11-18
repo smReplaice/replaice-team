@@ -2,6 +2,9 @@ import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsDateString, IsOptional, IsString, MinLength } from 'class-validator';
 import { LeaveService } from './leave.service';
+import { SandwichLeaveService } from './sandwich-leave.service';
+import { EarnedLeaveEligibilityService } from './earned-leave-eligibility.service';
+import { HolidaysService } from '../holidays/holidays.service';
 import { AuthUser } from '../../common/constants';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
@@ -14,6 +17,7 @@ class CreateRequestDto {
   @IsString() @MinLength(5) reason: string;
   @IsOptional() @IsString() attachmentKey?: string;
   @IsOptional() @IsString() backupContactId?: string;
+  @IsOptional() @IsString() hrOverrideReason?: string;
 }
 
 class DecideDto {
@@ -25,7 +29,12 @@ class DecideDto {
 @ApiBearerAuth()
 @Controller('leave')
 export class LeaveController {
-  constructor(private svc: LeaveService) {}
+  constructor(
+    private svc: LeaveService,
+    private sandwich: SandwichLeaveService,
+    private eligibility: EarnedLeaveEligibilityService,
+    private holidays: HolidaysService,
+  ) {}
 
   @Get('types')
   types() {
@@ -42,6 +51,47 @@ export class LeaveController {
   @Roles('HR_ADMIN', 'SUPER_ADMIN')
   updateType(@Param('id') id: string, @Body() patch: Record<string, any>) {
     return this.svc.updateType(id, patch);
+  }
+
+  @Get('policy')
+  getPolicy() {
+    return this.sandwich.getPolicy();
+  }
+
+  @Patch('policy')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  updatePolicy(@CurrentUser() user: AuthUser, @Body() patch: Record<string, any>) {
+    return this.sandwich.updatePolicy(patch);
+  }
+
+  @Get('eligibility')
+  myEligibility(@CurrentUser() user: AuthUser) {
+    return this.eligibility.check(user.employeeId || 'none');
+  }
+
+  @Post('sandwich/analyze')
+  async analyzeSandwich(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: { leaveTypeCode: string; startDate: string; endDate: string },
+  ) {
+    const holidays = await this.holidays.holidayMap(new Date().getUTCFullYear());
+    const existing = await this.svc.listRequests(user, 'mine');
+    const approvedLeaves = (existing || [])
+      .filter(r => r.status === 'APPROVED')
+      .map(r => ({
+        startDate: r.startDate,
+        endDate: r.endDate,
+        leaveTypeCode: r.leaveTypeCode,
+        status: r.status,
+      }));
+    return this.sandwich.analyzeSandwich({
+      employeeId: user.employeeId || 'none',
+      leaveTypeCode: dto.leaveTypeCode,
+      startDate: dto.startDate,
+      endDate: dto.endDate,
+      holidays,
+      existingApprovedLeaves: approvedLeaves,
+    });
   }
 
   @Get('balance')

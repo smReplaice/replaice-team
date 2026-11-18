@@ -14,7 +14,14 @@ export function BrandLogo({ onDark, height = 34 }: { onDark?: boolean; height?: 
       component="img"
       src={useWhite ? logoWhite : logoBlue}
       alt="Replaice Team"
-      sx={{ height, width: 'auto', display: 'block' }}
+      sx={{
+        height,
+        width: 'auto',
+        maxWidth: '100%',
+        display: 'block',
+        objectFit: 'contain',
+        objectPosition: 'left center',
+      }}
     />
   );
 }

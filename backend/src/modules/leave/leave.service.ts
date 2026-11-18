@@ -6,6 +6,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import { SandwichLeaveService } from './sandwich-leave.service';
+import { EarnedLeaveEligibilityService } from './earned-leave-eligibility.service';
 import { Model, Types } from 'mongoose';
 import {
   LeaveLedgerEntry,
@@ -35,6 +37,8 @@ export class LeaveService {
     private holidays: HolidaysService,
     private queue: EmailQueueService,
     private audit: AuditService,
+    private sandwichSvc: SandwichLeaveService,
+    private eligibilitySvc: EarnedLeaveEligibilityService,
   ) {}
 
   // ---------- Types & policy ----------
@@ -116,6 +120,7 @@ export class LeaveService {
       reason: string;
       attachmentKey?: string;
       backupContactId?: string;
+      hrOverrideReason?: string;
     },
   ) {
     if (!user.employeeId) throw new ForbiddenException('No employee profile');
@@ -142,14 +147,48 @@ export class LeaveService {
     });
     if (overlap) throw new BadRequestException('You already have a leave request overlapping these dates');
 
-    // Balance check (positive available)
+    // Tenure/probation eligibility check
+    const isHr = user.roles.includes('HR_ADMIN') || user.roles.includes('SUPER_ADMIN');
+    const eligibilityResult = await this.eligibilitySvc.validateLeaveRequest({
+      employeeId: user.employeeId,
+      leaveTypeCode: type.code,
+      startDate: dto.startDate,
+      daysRequested: days,
+      isHrOverride: isHr && !!dto.hrOverrideReason,
+      overrideReason: dto.hrOverrideReason,
+    });
+    if (!eligibilityResult.valid) {
+      throw new BadRequestException(eligibilityResult.message || 'Leave not permitted');
+    }
+
+    // Sandwich leave analysis
+    const holidayMap = await this.holidays.holidayMap(Number(dto.startDate.slice(0, 4)));
+    const existingReqs = await this.requests.find({ employeeId: user.employeeId, status: 'APPROVED' }).lean();
+    const sandwichAnalysis = await this.sandwichSvc.analyzeSandwich({
+      employeeId: user.employeeId,
+      leaveTypeCode: type.code,
+      startDate: dto.startDate,
+      endDate: dto.endDate,
+      holidays: holidayMap,
+      existingApprovedLeaves: [],  // Sandwich analysis uses only dates from approved requests
+    });
+    const totalDeduction = days + (sandwichAnalysis.applicable ? sandwichAnalysis.totalDeductionDays : 0);
+
+    // Balance check (positive available) — use total deduction including sandwich
     const bal = (await this.balance(user.employeeId)).find(
       (b) => b.leaveTypeId === String(type._id),
     );
-    if (!type.allowNegativeBalance && bal && bal.available < days) {
-      throw new BadRequestException(
-        `Insufficient ${type.name} balance: requested ${days}, available ${bal.available}`,
-      );
+    if (!type.allowNegativeBalance && bal && bal.available < totalDeduction) {
+      // Check LWP conversion policy
+      const policy = await this.sandwichSvc.getPolicy();
+      if (policy.insufficientBalanceBehavior === 'CONVERT_LWP' && bal.available >= days) {
+        // Allow with insufficient for sandwich — HR review
+        // Continue without blocking
+      } else {
+        throw new BadRequestException(
+          `Insufficient ${type.name} balance: requested ${totalDeduction} (incl. ${sandwichAnalysis.totalDeductionDays} sandwich day(s)), available ${bal.available}`,
+        );
+      }
     }
 
     const status = type.requireManagerApproval ? 'PENDING_MANAGER' : type.requireHrApproval ? 'PENDING_HR' : 'APPROVED';

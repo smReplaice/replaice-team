@@ -55,10 +55,26 @@ export default function AttendancePage() {
   });
 
   const clock = useMutation({
-    mutationFn: (mode: 'in' | 'out') =>
-      mode === 'in'
-        ? api.post('/attendance/check-in', { workMode: 'OFFICE' })
-        : api.post('/attendance/check-out'),
+    mutationFn: async (mode: 'in' | 'out') => {
+      if (mode === 'out') return api.post('/attendance/check-out');
+      const body: Record<string, any> = { workMode: 'OFFICE' };
+      // Try to get GPS location
+      if (navigator.geolocation) {
+        const loc = await new Promise<any>((resolve) => {
+          navigator.geolocation.getCurrentPosition(
+            (pos) => resolve({
+              latitude: pos.coords.latitude,
+              longitude: pos.coords.longitude,
+              gpsAccuracy: pos.coords.accuracy,
+            }),
+            () => resolve(null),
+            { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
+          );
+        });
+        if (loc) Object.assign(body, loc);
+      }
+      return api.post('/attendance/check-in', body);
+    },
     onSuccess: () => {
       feedback.show('Done');
       queryClient.invalidateQueries();

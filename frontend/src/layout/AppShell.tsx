@@ -140,24 +140,22 @@ export default function AppShell() {
 
   const sidebar = (
     <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Stack direction="column" justifyContent="center" sx={{ px: 2.5, height: 76 }}>
-        <BrandLogo height={26} />
+      <Box sx={{ px: 2.5, height: 76, display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-start', gap: '2px' }}>
+        <BrandLogo height={28} />
         <Typography
-          variant="caption"
           sx={{
-            fontSize: '0.7rem',
-            fontWeight: 700,
-            letterSpacing: '0.45em',
+            fontSize: '0.72rem',
+            fontWeight: 600,
+            letterSpacing: '0.5em',
             textTransform: 'uppercase',
             color: 'primary.main',
             lineHeight: 1,
-            mt: 0.4,
-            ml: 0.15,
+            paddingLeft: '2px',
           }}
         >
           Team
         </Typography>
-      </Stack>
+      </Box>
       <Divider />
       <Box sx={{ overflowY: 'auto', flex: 1, pb: 2 }}>
         {groups.map((group) => (

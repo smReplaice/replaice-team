@@ -21,6 +21,7 @@ import { EmailTemplateService } from './email-template.service';
 import { EmailQueueService } from './email-queue.service';
 import { NotificationAuditService } from './notification-audit.service';
 import { EmailAdminController } from './email-admin.controller';
+import { BeaconWebhookController } from './beacon-webhook.controller';
 import { NotificationScheduler } from './notification-scheduler';
 import { Employee, EmployeeSchema } from '../employees/employee.schema';
 import { OnboardingCase, OnboardingCaseSchema } from '../onboarding/onboarding.schema';
@@ -57,7 +58,7 @@ import { UsersModule } from '../users/users.module';
     NotificationAuditService,
     NotificationScheduler,
   ],
-  controllers: [NotificationController, EmailAdminController],
+  controllers: [NotificationController, EmailAdminController, BeaconWebhookController],
   exports: [NotificationService, EmailQueueService, BeaconEmailProvider, EmailTemplateService],
 })
 export class NotificationModule {}

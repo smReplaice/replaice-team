@@ -208,6 +208,43 @@ export class EmployeesController {
   }
 
   /**
+   * Admin console: bulk-send invitations to ALL INVITED employees.
+   * Skips admins and already-active accounts. Returns per-employee results.
+   */
+  @Post('invite-all')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  async inviteAll(@CurrentUser() user: AuthUser) {
+    const emps = await this.employees.list({ status: { $ne: 'EXITED' } });
+    const results: { email: string; success: boolean; error?: string; link?: string }[] = [];
+    for (const emp of emps as any[]) {
+      if (!emp.userId) continue;
+      const account: any = await this.users.findById(emp.userId);
+      if (!account || account.status === 'ACTIVE') continue;
+      try {
+        const activationToken = account.activationToken || randomToken();
+        await this.users.update(String(account._id), { activationToken, refreshTokenHash: '' });
+        const appUrl = process.env.APP_PUBLIC_URL || 'http://localhost:5173';
+        const activationLink = `${appUrl}/activate?token=${activationToken}`;
+        await this.queue.emit('employee.invited:' + String(emp._id), String(emp._id) + ':bulk', [
+          {
+            kind: 'email',
+            templateKey: 'employee_invitation',
+            to: [{ email: emp.officialEmail || emp.personalEmail || account.email, userId: String(account._id) }],
+            vars: { employeeName: emp.fullName, activationUrl: activationLink },
+            relatedEntityType: 'employee',
+            relatedEntityId: String(emp._id),
+            category: 'SECURITY',
+          },
+        ]);
+        results.push({ email: emp.officialEmail || account.email, success: true, link: activationLink });
+      } catch (e: any) {
+        results.push({ email: emp.officialEmail || account.email, success: false, error: e?.message });
+      }
+    }
+    return { invited: results.filter((r) => r.success).length, total: results.length, results };
+  }
+
+  /**
    * Admin console: send (or re-send) the activation invitation for an employee.
    * Generates a fresh single-use token, emails the activation link via Beacon,
    * and returns the link so the admin can also share it manually.

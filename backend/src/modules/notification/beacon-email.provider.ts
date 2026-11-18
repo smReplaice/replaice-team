@@ -84,9 +84,7 @@ export class BeaconEmailProvider {
       service_name: cfg.serviceName,
       subject: input.subject,
       html: input.html,
-      // per Beacon docs: is_new starts a fresh thread; is_reply marks a reply.
-      // Both are required and are NOT interchangeable — always explicit.
-      is_new: 'true',
+      // per Beacon docs: is_reply is the required field (string, not boolean)
       is_reply: 'false',
       uuid: threadUuid,
       ...(input.attachments?.length

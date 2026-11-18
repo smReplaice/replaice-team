@@ -9,7 +9,7 @@ import {
   Req,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { IsIn, IsObject, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsIn, IsNumber, IsObject, IsOptional, IsString, MinLength } from 'class-validator';
 import { Request } from 'express';
 import { AttendanceService } from './attendance.service';
 import { AuthUser } from '../../common/constants';
@@ -19,6 +19,9 @@ import { Roles } from '../../common/decorators/roles.decorator';
 class CheckInDto {
   @IsIn(['OFFICE', 'WFH', 'FIELD']) workMode: 'OFFICE' | 'WFH' | 'FIELD';
   @IsOptional() @IsString() note?: string;
+  @IsOptional() @IsNumber() latitude?: number;
+  @IsOptional() @IsNumber() longitude?: number;
+  @IsOptional() @IsNumber() gpsAccuracy?: number;
 }
 
 class RegularizeDto {

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -80,14 +81,63 @@ export default function Dashboard() {
     queryFn: () => api.get('/team-vibes/feed?tab=ALL&limit=3').then((r) => r.data.items || r.data),
   });
 
+  const [locationState, setLocationState] = useState<{ loading: boolean; error?: string }>({ loading: false });
+
+  const getLocation = (): Promise<{ latitude: number; longitude: number; gpsAccuracy: number } | null> => {
+    setLocationState({ loading: true });
+    return new Promise((resolve) => {
+      if (!navigator.geolocation) {
+        setLocationState({ loading: false, error: 'Location services not supported on this device.' });
+        resolve(null);
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          setLocationState({ loading: false });
+          resolve({
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            gpsAccuracy: pos.coords.accuracy,
+          });
+        },
+        (err) => {
+          let msg = 'Unable to get your location. ';
+          if (err.code === err.PERMISSION_DENIED) msg += 'Please allow location access in your browser settings.';
+          else if (err.code === err.POSITION_UNAVAILABLE) msg += 'Location unavailable. Try again or contact HR.';
+          else if (err.code === err.TIMEOUT) msg += 'Location request timed out. Please retry.';
+          setLocationState({ loading: false, error: msg });
+          resolve(null);
+        },
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
+      );
+    });
+  };
+
   const clockIn = useMutation({
-    mutationFn: (mode: 'OFFICE' | 'WFH' | 'FIELD') =>
-      api.post('/attendance/check-in', { workMode: mode }),
+    mutationFn: async (mode: 'OFFICE' | 'WFH' | 'FIELD') => {
+      const body: Record<string, any> = { workMode: mode };
+      if (mode === 'OFFICE') {
+        const loc = await getLocation();
+        if (loc) {
+          body.latitude = loc.latitude;
+          body.longitude = loc.longitude;
+          body.gpsAccuracy = loc.gpsAccuracy;
+        }
+        // Continue without location — backend will reject if geofence enforced
+      }
+      return api.post('/attendance/check-in', body);
+    },
     onSuccess: () => {
       feedback.show('Checked in. Have a great day!');
       queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     },
-    onError: (e) => feedback.show(apiError(e), true),
+    onError: (e) => {
+      const msg = apiError(e);
+      feedback.show(msg, true);
+      if (locationState.error) {
+        setTimeout(() => feedback.show(locationState.error!, true), 100);
+      }
+    },
   });
   const clockOut = useMutation({
     mutationFn: () => api.post('/attendance/check-out'),

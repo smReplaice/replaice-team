@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Alert,
   Button,
   Card,
   Dialog,
@@ -39,6 +40,30 @@ export default function LeavePage() {
     queryKey: ['leave-types'],
     queryFn: () => api.get('/leave/types').then((r) => r.data),
   });
+  const { data: eligibility } = useQuery({
+    queryKey: ['leave-eligibility'],
+    queryFn: () => api.get('/leave/eligibility').then((r) => r.data),
+  });
+  const [sandwichPreview, setSandwichPreview] = useState<any>(null);
+
+  // Fetch sandwich analysis when dates change
+  const checkSandwich = async (typeCode: string, startDate: string, endDate: string) => {
+    if (!typeCode || !startDate || !endDate) return setSandwichPreview(null);
+    try {
+      const r = await api.post('/leave/sandwich/analyze', { leaveTypeCode: typeCode, startDate, endDate });
+      setSandwichPreview(r.data);
+    } catch {
+      setSandwichPreview(null);
+    }
+  };
+
+  // Trigger sandwich check when form dates/type change
+  useEffect(() => {
+    const typeCode = types?.find((t: any) => t.id === form.leaveTypeId)?.code;
+    if (typeCode) checkSandwich(typeCode, form.startDate, form.endDate);
+    else setSandwichPreview(null);
+  }, [form.leaveTypeId, form.startDate, form.endDate]);
+
   const { data: requests, isLoading } = useQuery({
     queryKey: ['leave-requests'],
     queryFn: () => api.get('/leave/requests?scope=mine').then((r) => r.data),
@@ -186,6 +211,23 @@ export default function LeavePage() {
               <MenuItem value="full">Full day</MenuItem>
               <MenuItem value="half">Half day</MenuItem>
             </TextField>
+            {eligibility && form.leaveTypeId && types?.find((t: any) => t.id === form.leaveTypeId)?.code === 'PL' && (
+              <Alert severity={eligibility.canApplyEl ? 'info' : 'warning'} sx={{ borderRadius: 3, fontSize: 13 }}>
+                <strong>EL Eligibility ({eligibility.tier.replace('_', ' ').toLowerCase()})</strong> —
+                Max {eligibility.maxElDaysPerApplication}d per application, {eligibility.minNoticeDays}d notice.
+                {!eligibility.canApplyEl && ' EL unavailable during probation — HR override available for emergencies.'}
+              </Alert>
+            )}
+            {sandwichPreview && sandwichPreview.applicable && (
+              <Alert severity="warning" sx={{ borderRadius: 3, fontSize: 13 }}>
+                <strong>Sandwich leave detected</strong> —
+                Requested working days + {sandwichPreview.sandwichDates.length} intervening day(s) = {' '}
+                <strong>{sandwichPreview.sandwichDates.length + 1} total deduction days</strong>.
+                <Typography variant="caption" display="block" sx={{ mt: 0.5 }}>
+                  Sandwich dates: {sandwichPreview.sandwichDates.join(', ')}
+                </Typography>
+              </Alert>
+            )}
             <TextField
               label="Reason"
               multiline
