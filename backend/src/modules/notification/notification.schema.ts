@@ -14,6 +14,7 @@ export const NOTIFICATION_CATEGORIES = [
   'LEAVE',
   'PERFORMANCE',
   'SECURITY',
+  'TASKS',
 ] as const;
 
 export const PREFERENCE_CATEGORIES: { key: string; label: string; mandatory: boolean }[] = [

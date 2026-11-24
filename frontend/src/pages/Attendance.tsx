@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { getBestLocationFix } from '../utils/geo';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Button,
@@ -58,21 +59,9 @@ export default function AttendancePage() {
     mutationFn: async (mode: 'in' | 'out') => {
       if (mode === 'out') return api.post('/attendance/check-out');
       const body: Record<string, any> = { workMode: 'OFFICE' };
-      // Try to get GPS location
-      if (navigator.geolocation) {
-        const loc = await new Promise<any>((resolve) => {
-          navigator.geolocation.getCurrentPosition(
-            (pos) => resolve({
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              gpsAccuracy: pos.coords.accuracy,
-            }),
-            () => resolve(null),
-            { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
-          );
-        });
-        if (loc) Object.assign(body, loc);
-      }
+      // Best-of-N fresh GPS fix — indoor first reads are often coarse
+      const loc = await getBestLocationFix(3);
+      if (loc) Object.assign(body, loc);
       return api.post('/attendance/check-in', body);
     },
     onSuccess: () => {

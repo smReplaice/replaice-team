@@ -27,11 +27,28 @@ export function haversineDistance(a: GeoPoint, b: GeoPoint): number {
 
 /**
  * Validate reported GPS coordinates against an office geofence.
- * Rejects missing/invalid coords, poor accuracy, and out-of-range positions.
+ * Rejects missing/invalid coords, unacceptably poor accuracy, and out-of-range positions.
+ *
+ * Accuracy policy (indoor-friendly):
+ *  - accuracy ≤ preferredAccuracyMeters  → trusted at face value; standard radius applies.
+ *  - preferredAccuracyMeters < accuracy ≤ maxAccuracyMeters → accepted, but the geofence
+ *    radius grows by the accuracy shortfall, since a coarse fix may place a genuinely
+ *    present employee tens of metres off (typical on upper floors of an office tower).
+ *  - accuracy > maxAccuracyMeters → POOR_GPS_ACCURACY rejection.
+ *
+ * Falls back to the legacy single `accuracyThresholdMeters` (no slack) when the
+ * preferred/max pair is absent, so older callers keep their previous behaviour.
  */
 export function validateGeofence(
   reported: { latitude?: number; longitude?: number; accuracy?: number },
-  office: { latitude: number; longitude: number; allowedRadiusMeters: number; accuracyThresholdMeters: number },
+  office: {
+    latitude: number;
+    longitude: number;
+    allowedRadiusMeters: number;
+    accuracyThresholdMeters?: number;
+    preferredAccuracyMeters?: number;
+    maxAccuracyMeters?: number;
+  },
 ): GeoValidationResult {
   if (
     typeof reported.latitude !== 'number' ||
@@ -49,13 +66,21 @@ export function validateGeofence(
     { latitude: office.latitude, longitude: office.longitude },
   );
 
+  const preferred = office.preferredAccuracyMeters ?? office.accuracyThresholdMeters ?? 100;
+  const max = office.maxAccuracyMeters ?? office.accuracyThresholdMeters ?? 250;
+
   const accuracy = reported.accuracy ?? 99999;
-  const accuracyAdequate = accuracy <= office.accuracyThresholdMeters;
-  const withinGeofence = distanceMeters <= office.allowedRadiusMeters;
+  const accuracyAdequate = accuracy <= max; // hard ceiling only
 
   if (!accuracyAdequate) {
-    return { distanceMeters, withinGeofence, accuracyAdequate, valid: false, reason: 'POOR_GPS_ACCURACY' };
+    return { distanceMeters, withinGeofence: false, accuracyAdequate, valid: false, reason: 'POOR_GPS_ACCURACY' };
   }
+
+  // Accuracy-aware slack: coarse (but acceptable) fixes earn extra radius.
+  const slack = Math.max(0, accuracy - preferred);
+  const effectiveRadius = office.allowedRadiusMeters + slack;
+  const withinGeofence = distanceMeters <= effectiveRadius;
+
   if (!withinGeofence) {
     return { distanceMeters, withinGeofence, accuracyAdequate, valid: false, reason: 'OUTSIDE_GEOFENCE' };
   }

@@ -130,7 +130,7 @@ export class AgentService {
             {
               kind: 'inApp', userId: String(emp.userId),
               title: `📋 Daily briefing: ${stats.dueToday} due today${stats.overdue ? `, ${stats.overdue} overdue` : ''}`,
-              message: summary.slice(0, 140),
+              message: `${this.istGreeting()}, ${(emp.fullName?.split(' ')[0]) || 'there'}! ${summary}`.slice(0, 180),
               category: 'HR_UPDATES', actionUrl: '/dashboard',
               relatedEntityType: 'daily_briefing', relatedEntityId: `${empId}:${today}`,
             },
@@ -180,10 +180,25 @@ export class AgentService {
     return null;
   }
 
-  /** DeepSeek summary — concise, personalized, facts-only. Fallback is deterministic. */
+  /** IST time-of-day greeting — reflects when the employee is actually viewing. */
+  private istGreeting(): string {
+    const hour = Number(new Date().toLocaleString('en-GB', { timeZone: 'Asia/Kolkata', hour: 'numeric', hour12: false }));
+    if (hour < 12) return 'Good morning';
+    if (hour < 17) return 'Good afternoon';
+    return 'Good evening';
+  }
+
+  /** Strip any leading greeting (and optional name salutation) so display-time greeting doesn't double up. */
+  private stripGreeting(summary: string, firstName?: string): string {
+    let out = summary.replace(/^(good\s+(day|morning|afternoon|evening)|hi|hello|hey)[^,.!]*[,.!]+\s*/i, '').trim();
+    if (firstName) out = out.replace(new RegExp(`^${firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[,\\s]+`, 'i'), '').trim();
+    return out;
+  }
+
+  /** DeepSeek summary — pushing, motivational, facts-only. Greeting is added at display time. */
   private async generateSummary(firstName: string, stats: any, highlights: any[]) {
     if (!stats.dueToday && !stats.overdue && !stats.upcoming) {
-      return { summary: `No pending tasks today, ${firstName}. Great time to pick up something new!`, source: 'FALLBACK' as const };
+      return { summary: `Clean slate — nothing pending on your plate! Perfect day to get ahead: pick up a new task or lend a teammate a hand. Momentum loves company.`, source: 'FALLBACK' as const };
     }
     if (!process.env.DEEPSEEK_API_KEY) {
       return { summary: this.fallbackSummary(firstName, stats, highlights), source: 'FALLBACK' as const };
@@ -205,14 +220,14 @@ export class AgentService {
             messages: [
               {
                 role: 'system',
-                content: `You write a brief, friendly daily work briefing for an employee. Rules: use ONLY the verified facts provided (task counts, classifications, project names, days overdue). Never invent tasks, dates or performance judgments. Maximum 30 words. Warm but professional tone.`,
+                content: `You are an energetic team coach writing a daily work nudge. Rules: use ONLY the verified facts provided (task counts, classifications, project names, days overdue) — never invent tasks, dates or performance judgments. Push them to act TODAY: lead with overdue items if any, then due-today; call out the single most urgent task by name; end with one short motivational line. NEVER use the employee's name, a greeting, or any salutation — the app adds "Good evening, Name!" separately. Address the employee as "you". 35-50 words, energetic but professional.`,
               },
               {
                 role: 'user',
                 content: `Employee: ${firstName}. Stats: ${stats.dueToday} due today, ${stats.overdue} overdue, ${stats.upcoming} upcoming, ${stats.completedThisMonth} completed this month. Key items: ${facts}`,
               },
             ],
-            temperature: 0.7, max_tokens: 100,
+            temperature: 0.7, max_tokens: 140,
           }),
           signal: AbortSignal.timeout(10_000),
         },
@@ -220,7 +235,7 @@ export class AgentService {
       if (res.ok) {
         const json: any = await res.json();
         const text = String(json?.choices?.[0]?.message?.content || '').trim();
-        if (text.length >= 10 && text.length <= 300) return { summary: text, source: 'AI' as const };
+        if (text.length >= 10 && text.length <= 400) return { summary: this.stripGreeting(text, firstName), source: 'AI' as const };
       }
     } catch { /* fall through */ }
     return { summary: this.fallbackSummary(firstName, stats, highlights), source: 'FALLBACK' as const };
@@ -228,22 +243,27 @@ export class AgentService {
 
   private fallbackSummary(firstName: string, stats: any, highlights: any[]) {
     const parts: string[] = [];
-    if (stats.dueToday) parts.push(`${stats.dueToday} task${stats.dueToday > 1 ? 's' : ''} due today`);
     if (stats.overdue) {
       const worst = highlights.find((h) => h.classification === 'OVERDUE');
-      parts.push(`${stats.overdue} overdue${worst ? ` — ${worst.identifier} missed by ${worst.daysOverdue}d` : ''}`);
+      parts.push(`🚨 ${stats.overdue} overdue${worst ? ` — ${worst.identifier} is ${worst.daysOverdue}d past due` : ''}. Clear ${worst ? worst.identifier : 'them'} FIRST`);
     }
-    if (stats.upcoming) parts.push(`${stats.upcoming} upcoming`);
-    return `Good day, ${firstName}! You have ${parts.join(', ')}. Please review and update progress.`;
+    if (stats.dueToday) {
+      const nextDue = highlights.find((h) => h.classification === 'DUE_TODAY');
+      parts.push(`⚡ ${stats.dueToday} due today${nextDue ? ` — start with ${nextDue.identifier}` : ''}`);
+    }
+    if (stats.upcoming) parts.push(`${stats.upcoming} more on the radar`);
+    return `${parts.join(' · ')}. Open your task board now and knock them out — you've got this! 💪`;
   }
 
-  /** Employee's today briefing (or null). */
+  /** Employee's today briefing (or null). Greeting composed at view time (IST). */
   async myBriefing(user: AuthUser) {
     if (!user.employeeId) return null;
     const today = new Date().toISOString().slice(0, 10);
     const b = await this.briefings.findOne({ employeeId: user.employeeId, localDate: today, dismissedAt: { $exists: false } }).lean();
     if (!b) return null;
-    return { ...b, id: String(b._id) };
+    const firstName = (user.name || '').split(' ')[0] || 'there';
+    const message = `${this.istGreeting()}, ${firstName}! ${this.stripGreeting(String(b.summary || ''), firstName)}`;
+    return { ...b, id: String(b._id), message };
   }
 
   async dismissBriefing(user: AuthUser) {

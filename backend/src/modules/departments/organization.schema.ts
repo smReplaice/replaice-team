@@ -25,7 +25,12 @@ export class OfficeLocation {
   @Prop() latitude?: number;
   @Prop() longitude?: number;
   @Prop({ default: 150 }) allowedRadiusMeters: number;
+  /** Deprecated single threshold — superseded by preferred/max pair (kept for older deployments). */
   @Prop({ default: 75 }) accuracyThresholdMeters: number;
+  /** Fixes at least this accurate are trusted at face value inside the standard radius. */
+  @Prop({ default: 100 }) preferredAccuracyMeters: number;
+  /** Fixes reported with accuracy above this are rejected outright (POOR_GPS_ACCURACY). */
+  @Prop({ default: 250 }) maxAccuracyMeters: number;
   @Prop({ default: false }) geofenceEnabled: boolean;
   @Prop({ default: false }) monitoringMode: boolean; // log but don't block
 }

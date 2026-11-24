@@ -31,6 +31,7 @@ import { ApmPerformanceIntegrationModule } from './modules/apm/apm.module';
 import { AssetModule } from './modules/assets/asset.module';
 import { ProbationModule } from './modules/probation/probation.module';
 import { IdeaModule } from './modules/ideas/idea.module';
+import { TasksModule } from './modules/tasks/tasks.module';
 
 const uri = (process.env.MONGODB_URI || '').replace(/\/[^/?]+(\?|$)/, `/${process.env.DB_NAME || 'replaice-team-db'}$1`);
 
@@ -66,6 +67,7 @@ const uri = (process.env.MONGODB_URI || '').replace(/\/[^/?]+(\?|$)/, `/${proces
     AssetModule,
     ProbationModule,
     IdeaModule,
+    TasksModule,
   ],
 })
 export class AppModule {}

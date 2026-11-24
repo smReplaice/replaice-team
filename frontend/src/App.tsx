@@ -48,6 +48,7 @@ import MyAssetsPage from './pages/MyAssets';
 import IdeaBoardPage from './pages/IdeaBoard';
 import ProbationAdminPage from './pages/ProbationAdmin';
 import MyResignationPage from './pages/MyResignation';
+import MyDailyTasksPage from './pages/MyDailyTasks';
 import OffboardingDashboardPage from './pages/OffboardingDashboard';
 import ProfilePage from './pages/Profile';
 
@@ -99,6 +100,8 @@ export default function App() {
           <Route path="/attendance" element={<AttendancePage />} />
           <Route path="/leave" element={<LeavePage />} />
           <Route path="/wfh" element={<WfhPage />} />
+          <Route path="/my-resignation" element={<MyResignationPage />} />
+          <Route path="/my-tasks" element={<MyDailyTasksPage />} />
           <Route path="/reimbursements" element={<ReimbursementsPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/performance" element={<PerformancePage />} />

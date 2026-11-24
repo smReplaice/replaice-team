@@ -25,7 +25,7 @@ import { api, apiError } from '../api/client';
 import { Page, Loading, StatusChip, useFeedback, prettyStatus } from '../components/ui';
 import { useNavigate } from 'react-router-dom';
 
-const CATEGORIES = ['ALL', 'UNREAD', 'APPROVALS', 'HR_UPDATES', 'ATTENDANCE', 'REIMBURSEMENTS', 'LEAVE', 'PERFORMANCE', 'SECURITY'];
+const CATEGORIES = ['ALL', 'UNREAD', 'APPROVALS', 'TASKS', 'HR_UPDATES', 'ATTENDANCE', 'REIMBURSEMENTS', 'LEAVE', 'PERFORMANCE', 'SECURITY'];
 
 export default function NotificationsPage() {
   const nav = useNavigate();

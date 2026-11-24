@@ -13,6 +13,7 @@ import Inventory2Icon from '@mui/icons-material/Inventory2';
 import LightbulbIcon from '@mui/icons-material/Lightbulb';
 import VerifiedUserIcon from '@mui/icons-material/VerifiedUser';
 import PersonRemoveIcon from '@mui/icons-material/PersonRemove';
+import ChecklistIcon from '@mui/icons-material/Checklist';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useState } from 'react';
 import {
@@ -84,6 +85,7 @@ const HR_OR_SUPER = ['HR_ADMIN', 'SUPER_ADMIN'];
 export const NAV: NavItem[] = [
   { to: '/dashboard', label: 'Dashboard', icon: <DashboardIcon />, group: 'My Workspace' },
   { to: '/team-vibes', label: 'Team Vibes', icon: <CelebrationIcon />, group: 'My Workspace' },
+  { to: '/my-tasks', label: 'My Daily Tasks', icon: <ChecklistIcon />, group: 'My Workspace' },
   { to: '/attendance', label: 'My Attendance', icon: <AttendanceIcon />, group: 'My Workspace' },
   { to: '/leave', label: 'Leave', icon: <LeaveIcon />, group: 'My Workspace' },
   { to: '/wfh', label: 'Work From Home', icon: <WfhIcon />, group: 'My Workspace' },

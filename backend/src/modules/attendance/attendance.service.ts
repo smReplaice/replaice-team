@@ -98,6 +98,8 @@ export class AttendanceService {
             longitude: geoOffice.longitude,
             allowedRadiusMeters: geoOffice.allowedRadiusMeters,
             accuracyThresholdMeters: geoOffice.accuracyThresholdMeters,
+            preferredAccuracyMeters: geoOffice.preferredAccuracyMeters,
+            maxAccuracyMeters: geoOffice.maxAccuracyMeters,
           },
         );
         // Store geofence evidence regardless of outcome

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { getBestLocationFix } from '../utils/geo';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Alert,
@@ -85,32 +86,9 @@ export default function Dashboard() {
 
   const getLocation = (): Promise<{ latitude: number; longitude: number; gpsAccuracy: number } | null> => {
     setLocationState({ loading: true });
-    return new Promise((resolve) => {
-      if (!navigator.geolocation) {
-        setLocationState({ loading: false, error: 'Location services not supported on this device.' });
-        resolve(null);
-        return;
-      }
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          setLocationState({ loading: false });
-          resolve({
-            latitude: pos.coords.latitude,
-            longitude: pos.coords.longitude,
-            gpsAccuracy: pos.coords.accuracy,
-          });
-        },
-        (err) => {
-          let msg = 'Unable to get your location. ';
-          if (err.code === err.PERMISSION_DENIED) msg += 'Please allow location access in your browser settings.';
-          else if (err.code === err.POSITION_UNAVAILABLE) msg += 'Location unavailable. Try again or contact HR.';
-          else if (err.code === err.TIMEOUT) msg += 'Location request timed out. Please retry.';
-          setLocationState({ loading: false, error: msg });
-          resolve(null);
-        },
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 30000 }
-      );
-    });
+    return getBestLocationFix(3, (msg) => setLocationState((prev) => ({ ...prev, error: msg }))).finally(() =>
+      setLocationState((s) => ({ ...s, loading: false })),
+    );
   };
 
   const clockIn = useMutation({
@@ -172,7 +150,7 @@ export default function Dashboard() {
           onClose={() => dismissBriefing.mutate()}
         >
           <Stack spacing={0.5}>
-            <Typography variant="body1" fontWeight={600}>{briefing.summary}</Typography>
+            <Typography variant="body1" fontWeight={600}>{briefing.message || briefing.summary}</Typography>
             {(briefing.highlights || []).slice(0, 4).map((h: any, i: number) => (
               <Typography key={i} variant="caption" color="text.secondary">
                 {h.classification === 'OVERDUE' ? '⚠️' : '📋'} {h.identifier} — {h.subject} ({h.project}){h.daysOverdue ? ` · ${h.daysOverdue}d overdue` : ''}

@@ -22,10 +22,11 @@ import DoneAllIcon from '@mui/icons-material/DoneAll';
 import ArchiveOutlinedIcon from '@mui/icons-material/ArchiveOutlined';
 import { api, apiBase, getAccessToken } from '../api/client';
 
-const CATEGORY_FILTERS = ['ALL', 'UNREAD', 'APPROVALS', 'HR_UPDATES', 'ATTENDANCE', 'REIMBURSEMENTS', 'LEAVE'];
+const CATEGORY_FILTERS = ['ALL', 'UNREAD', 'APPROVALS', 'TASKS', 'HR_UPDATES', 'ATTENDANCE', 'REIMBURSEMENTS', 'LEAVE'];
 
 const CATEGORY_ICON: Record<string, string> = {
   APPROVALS: '📝',
+  TASKS: '✅',
   HR_UPDATES: '🏢',
   ATTENDANCE: '🕒',
   REIMBURSEMENTS: '💳',
