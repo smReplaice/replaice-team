@@ -65,8 +65,8 @@ export class Candidate {
   @Prop({ type: [String], default: [] }) skills: string[];
   @Prop() education?: string;
   @Prop() certifications?: string;
-  @Prop({ type: [{ fileName: String, storageKey: String, uploadedAt: Date }], default: [] })
-  resumeVersions: { fileName?: string; storageKey?: string; uploadedAt?: Date }[];
+  @Prop({ type: [{ fileName: String, storageKey: String, uploadedAt: Date, parsedAt: Date, parseSource: String }], default: [] })
+  resumeVersions: { fileName?: string; storageKey?: string; uploadedAt?: Date; parsedAt?: Date; parseSource?: string }[];
   @Prop({ type: [{ sourceType: String, sourceName: String, referrerEmployeeId: String, at: Date, notes: String }], default: [] })
   sourceHistory: any[];
   @Prop({ default: 'PENDING', enum: ['PENDING', 'GRANTED', 'DECLINED'] }) consentStatus: string;
@@ -74,11 +74,43 @@ export class Candidate {
   @Prop({ type: [String], default: [] }) recruiterNotes: string[];
   @Prop() lastContactedAt?: Date;
   @Prop() anonymizedAt?: Date;
+  // ---- talent intelligence extensions ----
+  @Prop() currentCtc?: number; // annual, candidate currency
+  @Prop() expectedCtc?: number; // annual, candidate currency
+  @Prop({ default: 'INR' }) ctcCurrency?: string;
+  @Prop() noticePeriodDays?: number;
+  @Prop({ type: [{ company: String, designation: String, startDate: String, endDate: String, description: String }], default: [] })
+  employmentHistory: { company?: string; designation?: string; startDate?: string; endDate?: string; description?: string }[];
+  @Prop({ type: [{ degree: String, institution: String, graduationYear: String }], default: [] })
+  educationHistory: { degree?: string; institution?: string; graduationYear?: string }[];
+  @Prop({ type: Object }) links?: { linkedin?: string; github?: string; portfolio?: string };
+  @Prop({ type: [String], default: [] }) tags: string[];
+  @Prop({ default: false, index: true }) bookmarked: boolean;
+  @Prop({ default: 'ACTIVE', enum: ['ACTIVE', 'PASSIVE', 'ON_HOLD', 'ARCHIVED'] }) talentStatus: string;
+  @Prop() aiSummary?: string; // AI-generated profile digest from resume
+  @Prop() parsedAt?: Date;
+  @Prop({ type: [{ byUserId: String, byName: String, text: String, at: Date }], default: [] })
+  notes: { byUserId?: string; byName?: string; text: string; at?: Date }[];
 }
 export type CandidateDocument = HydratedDocument<Candidate>;
 export const CandidateSchema = SchemaFactory.createForClass(Candidate);
 CandidateSchema.index({ email: 1 }, { unique: true });
 CandidateSchema.index({ 'skills': 1 });
+CandidateSchema.index({ bookmarked: 1, updatedAt: -1 });
+CandidateSchema.index({ tags: 1 });
+
+/** HR-curated named lists of candidates for future requirements. */
+@Schema({ collection: 'talent_collections', timestamps: true })
+export class TalentCollection {
+  @Prop({ required: true }) name: string;
+  @Prop() description?: string;
+  @Prop({ type: [String], default: [] }) candidateIds: string[];
+  @Prop() createdByUserId?: string;
+  @Prop() createdBy?: string;
+}
+export type TalentCollectionDocument = HydratedDocument<TalentCollection>;
+export const TalentCollectionSchema = SchemaFactory.createForClass(TalentCollection);
+TalentCollectionSchema.index({ name: 1 });
 
 @Schema({ collection: 'candidate_applications', timestamps: true })
 export class CandidateApplication {

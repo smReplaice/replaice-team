@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -20,6 +21,8 @@ import {
   REQ_STATES,
   Requisition,
   RequisitionDocument,
+  TalentCollection,
+  TalentCollectionDocument,
 } from './recruitment.schema';
 import { EmployeesService } from '../employees/employees.service';
 import { EmailQueueService } from '../notification/email-queue.service';
@@ -27,6 +30,7 @@ import { NotificationService } from '../notification/notification.service';
 import { AuditService } from '../audit/audit.service';
 import { OnboardingService } from '../onboarding/onboarding.service';
 import { UsersService } from '../users/users.service';
+import { S3Service } from '../uploads/s3.service';
 import { AuthUser } from '../../common/constants';
 
 const REQ_TRANSITIONS: Record<string, string[]> = {
@@ -47,18 +51,22 @@ const isDirector = (u: AuthUser) => u.roles.includes('SUPER_ADMIN') || u.roles.i
 
 @Injectable()
 export class RecruitmentService {
+  private readonly logger = new Logger(RecruitmentService.name);
+
   constructor(
     @InjectModel(Requisition.name) private reqs: Model<RequisitionDocument>,
     @InjectModel(Candidate.name) private candidates: Model<CandidateDocument>,
     @InjectModel(CandidateApplication.name) private apps: Model<CandidateApplicationDocument>,
     @InjectModel(Interview.name) private interviews: Model<InterviewDocument>,
     @InjectModel(Offer.name) private offers: Model<OfferDocument>,
+    @InjectModel(TalentCollection.name) private collections: Model<TalentCollectionDocument>,
     private employees: EmployeesService,
     private queue: EmailQueueService,
     private notify: NotificationService,
     private audit: AuditService,
     private onboarding: OnboardingService,
     private users: UsersService,
+    private s3: S3Service,
   ) {}
 
   // ---------------- requisitions ----------------
@@ -232,15 +240,49 @@ export class RecruitmentService {
     const applications = await this.apps.find({ candidateId: id }).lean();
     const reqIds = applications.map((a: any) => String(a.requisitionId));
     const reqs = reqIds.length ? await this.reqs.find({ _id: { $in: reqIds } }).lean() : [];
+    const appsHydrated = applications.map((a: any) => ({
+      ...a,
+      id: String(a._id),
+      jobTitle: reqs.find((r: any) => String(r._id) === String(a.requisitionId))?.jobTitle,
+      requisitionNumber: reqs.find((r: any) => String(r._id) === String(a.requisitionId))?.requisitionNumber,
+    }));
+    // interviews (with feedback) across all applications
+    const appIds = appsHydrated.map((a: any) => String(a.id));
+    const interviews = appIds.length
+      ? await this.interviews.find({ applicationId: { $in: appIds } }).sort({ scheduledAt: 1 }).lean()
+      : [];
+    const interviewerIds = [...new Set(interviews.map((i: any) => String(i.interviewerEmployeeId)))];
+    const interviewers = interviewerIds.length
+      ? await this.employees.findByIds(interviewerIds)
+      : [];
+    const offers = appIds.length ? await this.offers.find({ applicationId: { $in: appIds } }).sort({ version: -1 }).lean() : [];
+
+    // unified activity timeline
+    const timeline: any[] = [
+      { at: (doc as any).createdAt, type: 'CREATED', detail: 'Added to talent pool' },
+      ...(doc.sourceHistory || []).map((s: any) => ({ at: s.at, type: 'SOURCE', detail: `Source: ${s.sourceType}${s.sourceName ? ` (${s.sourceName})` : ''}` })),
+      ...(doc.resumeVersions || []).map((r: any) => ({ at: r.uploadedAt, type: 'RESUME', detail: `Resume uploaded: ${r.fileName}` })),
+      ...(doc.notes || []).map((n: any) => ({ at: n.at, type: 'NOTE', detail: `Note by ${n.byName || 'HR'}: ${String(n.text).slice(0, 80)}` })),
+      ...appsHydrated.flatMap((a: any) =>
+        (a.stageHistory || []).map((sh: any) => ({
+          at: sh.enteredAt, type: 'STAGE', detail: `${a.jobTitle || a.requisitionId}: ${String(sh.stage).replaceAll('_', ' ').toLowerCase()}${sh.note ? ` — ${sh.note}` : ''}`,
+        })),
+      ),
+      ...interviews.map((i: any) => ({ at: i.scheduledAt, type: 'INTERVIEW', detail: `Interview round ${i.roundNumber} (${i.roundName}) — ${i.status}` })),
+    ].filter((t) => t.at).sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
+
     return {
       ...doc,
       id: String(doc._id),
-      applications: applications.map((a: any) => ({
-        ...a,
-        id: String(a._id),
-        jobTitle: reqs.find((r: any) => String(r._id) === String(a.requisitionId))?.jobTitle,
-        requisitionNumber: reqs.find((r: any) => String(r._id) === String(a.requisitionId))?.requisitionNumber,
+      applications: appsHydrated,
+      interviews: interviews.map((i: any) => ({
+        ...i,
+        id: String(i._id),
+        interviewerName: interviewers.find((e: any) => String(e._id) === String(i.interviewerEmployeeId))?.fullName,
+        jobTitle: appsHydrated.find((a: any) => String(a.id) === String(i.applicationId))?.jobTitle,
       })),
+      offers: offers.map((o: any) => ({ ...o, id: String(o._id) })),
+      timeline: timeline.slice(0, 60),
     };
   }
 
@@ -251,6 +293,484 @@ export class RecruitmentService {
     doc.resumeVersions.push({ fileName: dto.fileName, storageKey: dto.storageKey, uploadedAt: new Date() });
     await doc.save();
     return doc;
+  }
+
+  // ---------------- talent intelligence ----------------
+
+  /** Candidate-focused dashboard cards for the Talent Pool workspace. */
+  async talentDashboard(user: AuthUser) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    const weekAgo = new Date(Date.now() - 7 * 86400000);
+    const [total, shortlistedAgg, interviewedCands, readyAgg, bookmarked, addedThisWeek, collections] = await Promise.all([
+      this.candidates.countDocuments(),
+      this.apps.distinct('candidateId', { currentStage: 'SHORTLISTED' }),
+      this.interviews.distinct('applicationId').then(async (appIds) =>
+        appIds.length ? this.apps.find({ _id: { $in: appIds } }).distinct('candidateId') : [],
+      ),
+      this.apps.distinct('candidateId', { currentStage: { $in: ['SELECTED', 'OFFER_APPROVAL', 'OFFER_SENT', 'OFFER_ACCEPTED'] } }),
+      this.candidates.countDocuments({ bookmarked: true }),
+      this.candidates.countDocuments({ createdAt: { $gte: weekAgo } }),
+      this.collections.countDocuments(),
+    ]);
+    const joiners = await this.candidates.countDocuments({
+      $or: [{ noticePeriodDays: { $lte: 15 } }, { availability: 'IMMEDIATE' }],
+      talentStatus: { $ne: 'ARCHIVED' },
+    });
+    return {
+      totalCandidates: total,
+      shortlisted: shortlistedAgg.length,
+      interviewed: interviewedCands.length,
+      readyToHire: readyAgg.length,
+      immediateJoiners: joiners,
+      bookmarked,
+      addedThisWeek,
+      collections,
+    };
+  }
+
+  /** Rich directory listing: search, advanced filters, sort, pagination. */
+  async searchCandidates(user: AuthUser, q: any) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    const page = Math.max(1, Number(q.page) || 1);
+    const limit = Math.min(50, Number(q.limit) || 24);
+    const filter: any = {};
+    if (q.q) {
+      filter.$or = [
+        { fullName: { $regex: q.q, $options: 'i' } },
+        { email: { $regex: q.q, $options: 'i' } },
+        { currentCompany: { $regex: q.q, $options: 'i' } },
+        { currentDesignation: { $regex: q.q, $options: 'i' } },
+      ];
+    }
+    if (q.skills) {
+      const skills = String(q.skills).split(',').map((s) => s.trim()).filter(Boolean);
+      filter.skills = { $all: skills.map((s) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')) };
+    }
+    if (q.minExp || q.maxExp) {
+      filter.totalExperienceYears = {};
+      if (q.minExp) filter.totalExperienceYears.$gte = Number(q.minExp);
+      if (q.maxExp) filter.totalExperienceYears.$lte = Number(q.maxExp);
+    }
+    if (q.location) filter.location = { $regex: q.location, $options: 'i' };
+    if (q.minCtc) filter.expectedCtc = { ...(filter.expectedCtc || {}), $gte: Number(q.minCtc) };
+    if (q.maxCtc) filter.expectedCtc = { ...(filter.expectedCtc || {}), $lte: Number(q.maxCtc) };
+    if (q.noticeDaysMax) filter.noticePeriodDays = { $lte: Number(q.noticeDaysMax) };
+    if (q.bookmarked === 'true') filter.bookmarked = true;
+    if (q.tags) filter.tags = { $in: String(q.tags).split(',').map((s) => s.trim()).filter(Boolean) };
+    if (q.talentStatus) filter.talentStatus = q.talentStatus;
+
+    let extraIds: string[] | null = null;
+    if (q.stage === 'shortlisted') extraIds = await this.apps.distinct('candidateId', { currentStage: 'SHORTLISTED' });
+    if (q.stage === 'interviewed') {
+      const appIds = await this.interviews.distinct('applicationId');
+      extraIds = appIds.length ? await this.apps.find({ _id: { $in: appIds } }).distinct('candidateId') : [];
+    }
+    if (q.stage === 'ready') extraIds = await this.apps.distinct('candidateId', { currentStage: { $in: ['SELECTED', 'OFFER_APPROVAL', 'OFFER_SENT', 'OFFER_ACCEPTED'] } });
+    if (extraIds) {
+      filter._id = { $in: extraIds };
+      if (!extraIds.length) return { items: [], total: 0, page, limit };
+    }
+
+    const sortMap: Record<string, any> = {
+      recent: { updatedAt: -1 },
+      experience: { totalExperienceYears: -1 },
+      expectedCtc: { expectedCtc: -1 },
+      name: { fullName: 1 },
+      notice: { noticePeriodDays: 1 },
+    };
+    const sort = sortMap[q.sort] || sortMap.recent;
+    const [rows, total] = await Promise.all([
+      this.candidates.find(filter, { resumeVersions: 0 }).sort(sort).skip((page - 1) * limit).limit(limit).lean(),
+      this.candidates.countDocuments(filter),
+    ]);
+    const ids = rows.map((r: any) => String(r._id));
+    const appCounts = ids.length
+      ? await this.apps.aggregate([
+          { $match: { candidateId: { $in: ids } } },
+          { $group: { _id: '$candidateId', count: { $sum: 1 }, stages: { $addToSet: '$currentStage' } } },
+        ])
+      : [];
+    const countMap = new Map(appCounts.map((a: any) => [String(a._id), a]));
+    return {
+      items: rows.map((r: any) => {
+        const agg = countMap.get(String(r._id));
+        return { ...r, id: String(r._id), applicationCount: agg?.count || 0, pipelineStages: agg?.stages || [] };
+      }),
+      total,
+      page,
+      limit,
+    };
+  }
+
+  async updateCandidate(user: AuthUser, id: string, patch: any) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
+    delete patch.email; // identity immutable here — avoids unique-index collisions
+    delete patch._id;
+    const doc = await this.candidates.findByIdAndUpdate(id, { $set: patch }, { new: true });
+    if (!doc) throw new NotFoundException('Candidate not found');
+    await this.audit.log({ actorId: user.userId, action: 'CANDIDATE.UPDATED', entity: 'candidates', entityId: id, after: patch });
+    return { ...doc.toObject(), id: String(doc._id) };
+  }
+
+  async addCandidateNote(user: AuthUser, id: string, text: string) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
+    if (!text?.trim()) throw new BadRequestException('Note text required');
+    const doc = await this.candidates.findByIdAndUpdate(
+      id,
+      { $push: { notes: { byUserId: user.userId, byName: user.name, text: text.trim(), at: new Date() } } },
+      { new: true },
+    );
+    if (!doc) throw new NotFoundException('Candidate not found');
+    return { ...doc.toObject(), id: String(doc._id) };
+  }
+
+  async toggleBookmark(user: AuthUser, id: string) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
+    const doc = await this.candidates.findById(id);
+    if (!doc) throw new NotFoundException('Candidate not found');
+    doc.bookmarked = !doc.bookmarked;
+    await doc.save();
+    return { id: String(doc._id), bookmarked: doc.bookmarked };
+  }
+
+  async resumeUrl(user: AuthUser, candidateId: string, versionIndex?: number) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    const doc = await this.candidates.findById(candidateId);
+    if (!doc) throw new NotFoundException('Candidate not found');
+    const versions = doc.resumeVersions || [];
+    if (!versions.length) throw new NotFoundException('No resume on file');
+    const v = versions[versionIndex != null ? Math.max(0, Math.min(versions.length - 1, Number(versionIndex))) : versions.length - 1];
+    const url = this.s3.storageAvailable() ? await this.s3.presignDownload(String(v.storageKey), 900) : null;
+    return { fileName: v.fileName, url, latest: versions.length - 1, total: versions.length };
+  }
+
+  // ---- resume upload + AI parsing ----
+
+  private async extractResumeText(buffer: Buffer, mime: string): Promise<string> {
+    try {
+      if (mime === 'application/pdf') {
+        // pdfjs-dist (Firefox's engine) — handles xref streams and modern PDFs reliably
+        const pdfjs: any = await import('pdfjs-dist/legacy/build/pdf.mjs');
+        const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, useSystemFonts: true }).promise;
+        let text = '';
+        const pages = Math.min(doc.numPages, 6);
+        for (let p = 1; p <= pages; p++) {
+          const page = await doc.getPage(p);
+          const content = await page.getTextContent();
+          text += content.items.map((i: any) => i.str).join(' ') + '\n';
+        }
+        await doc.destroy();
+        return text.replace(/\s{3,}/g, '  ').slice(0, 12000);
+      }
+      if (mime.includes('wordprocessingml') || mime === 'application/msword') {
+        const mammoth = await import('mammoth');
+        const res = await mammoth.extractRawText({ buffer });
+        return String(res.value || '').slice(0, 12000);
+      }
+      if (mime === 'text/plain') return buffer.toString('utf8').slice(0, 12000);
+    } catch (e: any) {
+      this.logger.warn(`resume text extraction failed: ${e.message}`);
+    }
+    return '';
+  }
+
+  /** DeepSeek chat → strict JSON. Returns null on any failure (callers fall back deterministically). */
+  private async deepseekJson(system: string, userPrompt: string, maxTokens = 1800): Promise<any | null> {
+    if (!process.env.DEEPSEEK_API_KEY) return null;
+    try {
+      const res = await fetch(`${process.env.DEEPSEEK_BASE_URL || 'https://api.deepseek.com'}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}` },
+        body: JSON.stringify({
+          model: process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: userPrompt },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.1,
+          max_tokens: maxTokens,
+        }),
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) return null;
+      const json: any = await res.json();
+      const text = String(json?.choices?.[0]?.message?.content || '').trim();
+      return JSON.parse(text);
+    } catch (e: any) {
+      this.logger.warn(`DeepSeek call failed: ${e.message}`);
+      return null;
+    }
+  }
+
+  private parseResumeSchema = {
+    type: 'object',
+    fields: 'fullName, email, phone, location, currentCompany, currentDesignation, totalExperienceYears (number, years), skills (array of short skill names), education, certifications, noticePeriodDays (number), expectedCtc (number, annual in INR), currentCtc (number, annual in INR), links {linkedin, github, portfolio}, employmentHistory (array of {company, designation, startDate YYYY-MM, endDate YYYY-MM or "Present", description}), aiSummary (2-sentence professional digest)',
+  };
+
+  /**
+   * Bulk resume upload → S3 → text extraction → DeepSeek parsing → duplicate detection → candidate creation.
+   * Returns a per-file result; duplicates get the resume attached to the existing profile instead.
+   */
+  async uploadResumes(user: AuthUser, files: Express.Multer.File[]) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
+    if (!files?.length) throw new BadRequestException('No files uploaded');
+    const results: any[] = [];
+    for (const file of files.slice(0, 10)) {
+      try {
+        const key = this.s3.buildKey('resumes', file.originalname, 'talent-pool');
+        await this.s3.putBuffer(key, file.buffer, file.mimetype);
+        const text = await this.extractResumeText(file.buffer, file.mimetype);
+        let parsed: any = null;
+        if (text.length > 80) {
+          parsed = await this.deepseekJson(
+            `You parse resumes into structured JSON for an ATS. Extract ONLY facts present in the text; use null for anything absent. Never invent data. Return JSON with keys: ${JSON.stringify(this.parseResumeSchema)}`,
+            `Resume text:\n"""${text}"""`,
+          );
+        }
+        const email = String(parsed?.email || '').toLowerCase().trim();
+        const phone = String(parsed?.phone || '').replace(/\D/g, '');
+        const dup = await this.candidates.findOne({
+          $or: [...(email ? [{ email }] : []), ...(phone ? [{ phone }] : [])],
+        });
+        const resumeEntry = {
+          fileName: file.originalname,
+          storageKey: key,
+          uploadedAt: new Date(),
+          parsedAt: parsed ? new Date() : undefined,
+          parseSource: parsed ? 'DEEPSEEK' : undefined,
+        };
+        if (dup) {
+          dup.resumeVersions.push(resumeEntry);
+          if (parsed?.skills?.length) dup.skills = [...new Set([...(dup.skills || []), ...parsed.skills])].slice(0, 40);
+          await dup.save();
+          results.push({ fileName: file.originalname, status: 'DUPLICATE', existing: { id: String(dup._id), fullName: dup.fullName, email: dup.email } });
+          continue;
+        }
+        const num = (v: any): number | undefined => {
+          if (typeof v === 'number' && Number.isFinite(v)) return v;
+          if (typeof v === 'string') {
+            const m = v.replace(/,/g, '').match(/-?\d+(\.\d+)?/);
+            if (m) return parseFloat(m[0]);
+          }
+          return undefined;
+        };
+        // deterministic experience fallback from employment dates (years, rounded to 1dp)
+        const history = Array.isArray(parsed?.employmentHistory) ? parsed.employmentHistory : [];
+        let totalExp = num(parsed?.totalExperienceYears);
+        if (totalExp == null && history.length) {
+          const months = history.reduce((sum: number, h: any) => {
+            const start = h?.startDate ? new Date(h.startDate.length === 7 ? `${h.startDate}-01` : h.startDate) : null;
+            const end = h?.endDate && h.endDate !== 'Present' ? new Date(h.endDate.length === 7 ? `${h.endDate}-01` : h.endDate) : new Date();
+            if (!start || isNaN(start.getTime()) || isNaN(end.getTime())) return sum;
+            return sum + Math.max(0, (end.getTime() - start.getTime()) / (30.44 * 86400000));
+          }, 0);
+          if (months >= 3) totalExp = Math.round((months / 12) * 10) / 10;
+        }
+        const doc = await this.candidates.create({
+          fullName: parsed?.fullName || file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '),
+          email: email || `unknown-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@resume.local`,
+          phone: parsed?.phone || undefined,
+          location: parsed?.location || undefined,
+          currentCompany: parsed?.currentCompany || undefined,
+          currentDesignation: parsed?.currentDesignation || undefined,
+          totalExperienceYears: totalExp,
+          skills: parsed?.skills || [],
+          education: parsed?.education || undefined,
+          certifications: parsed?.certifications || undefined,
+          noticePeriodDays: num(parsed?.noticePeriodDays),
+          expectedCtc: num(parsed?.expectedCtc),
+          currentCtc: num(parsed?.currentCtc),
+          links: parsed?.links || undefined,
+          employmentHistory: history,
+          educationHistory: [],
+          aiSummary: parsed?.aiSummary || undefined,
+          parsedAt: parsed ? new Date() : undefined,
+          resumeVersions: [resumeEntry],
+          sourceHistory: [{ sourceType: 'AI_RESUME_UPLOAD', sourceName: user.name, at: new Date(), notes: 'Uploaded via Talent Pool' }],
+        });
+        results.push({
+          fileName: file.originalname,
+          status: parsed ? 'CREATED_WITH_AI_PARSE' : 'CREATED_MANUAL_REVIEW',
+          candidate: { id: String(doc._id), fullName: doc.fullName, email: doc.email, skills: doc.skills, aiSummary: doc.aiSummary },
+        });
+      } catch (e: any) {
+        results.push({ fileName: file.originalname, status: 'ERROR', error: String(e.message).slice(0, 200) });
+      }
+    }
+    await this.audit.log({ actorId: user.userId, action: 'CANDIDATE.RESUMES_UPLOADED', entity: 'candidates', entityId: 'bulk', after: { count: results.length } });
+    return { results };
+  }
+
+  // ---- AI talent search + JD matching ----
+
+  /** Natural-language candidate search. AI ranks + explains; humans make every selection. */
+  async aiSearch(user: AuthUser, query: string) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    if (!query?.trim()) throw new BadRequestException('Search query required');
+    const pool = await this.candidates
+      .find({ talentStatus: { $ne: 'ARCHIVED' } }, {
+        fullName: 1, email: 1, location: 1, currentCompany: 1, currentDesignation: 1,
+        totalExperienceYears: 1, skills: 1, noticePeriodDays: 1, expectedCtc: 1, aiSummary: 1, tags: 1, employmentHistory: 1,
+      })
+      .limit(150)
+      .lean();
+    if (!pool.length) return { matches: [], source: 'EMPTY_POOL' };
+    const compact = pool.map((c: any) => ({
+      id: String(c._id), name: c.fullName, loc: c.location, company: c.currentCompany, role: c.currentDesignation,
+      yrs: c.totalExperienceYears, skills: (c.skills || []).slice(0, 15), notice: c.noticePeriodDays,
+      expCtc: c.expectedCtc, tags: c.tags, history: (c.employmentHistory || []).slice(0, 3).map((h: any) => `${h.designation} @ ${h.company}`),
+    }));
+    const ai = await this.deepseekJson(
+      `You are a recruiting search engine. Given a natural-language requirement and a candidate pool (JSON), return ONLY JSON: {"matches":[{"id":"<candidate id>","score":0-100,"reason":"one sentence why they fit","gaps":"one short concern or empty"}]}. Rank by fit, max 12 matches. Use ids exactly as given. Never invent candidates.`,
+      `Requirement: """${query.slice(0, 800)}"""\n\nCandidate pool:\n${JSON.stringify(compact).slice(0, 24000)}`,
+    );
+    if (ai?.matches?.length) {
+      const byId = new Map(pool.map((c: any) => [String(c._id), c]));
+      const matches = ai.matches
+        .filter((m: any) => byId.has(String(m.id)))
+        .map((m: any) => ({
+          ...byId.get(String(m.id)),
+          id: String(m.id),
+          aiScore: Math.max(0, Math.min(100, Math.round(Number(m.score) || 0))),
+          aiReason: String(m.reason || '').slice(0, 300),
+          aiGaps: String(m.gaps || '').slice(0, 200),
+        }));
+      return { matches, source: 'AI' };
+    }
+    // deterministic fallback: keyword/skill overlap scoring
+    const terms = query.toLowerCase().split(/[^a-z0-9+#.]+/).filter((t) => t.length > 2);
+    const scored = pool
+      .map((c: any) => {
+        const hay = `${c.fullName} ${c.currentCompany} ${c.currentDesignation} ${(c.skills || []).join(' ')} ${(c.tags || []).join(' ')} ${c.location}`.toLowerCase();
+        const hits = terms.filter((t) => hay.includes(t));
+        return { ...c, id: String(c._id), aiScore: Math.round((hits.length / Math.max(1, terms.length)) * 100), aiReason: `Matched: ${hits.join(', ') || 'partial'}`, aiGaps: '' };
+      })
+      .filter((c: any) => c.aiScore > 0)
+      .sort((a, b) => b.aiScore - a.aiScore)
+      .slice(0, 12);
+    return { matches: scored, source: 'KEYWORD_FALLBACK' };
+  }
+
+  /** Score the pool against an approved requisition's JD. Explanations only — humans select. */
+  async aiMatchRequisition(user: AuthUser, requisitionId: string) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    const req = await this.reqs.findById(requisitionId).lean();
+    if (!req) throw new NotFoundException('Requisition not found');
+    const pool = await this.candidates
+      .find({ talentStatus: { $ne: 'ARCHIVED' } }, {
+        fullName: 1, location: 1, currentCompany: 1, currentDesignation: 1, totalExperienceYears: 1,
+        skills: 1, noticePeriodDays: 1, expectedCtc: 1, education: 1, employmentHistory: 1,
+      })
+      .limit(120)
+      .lean();
+    if (!pool.length) return { requisition: { id: String(req._id), jobTitle: req.jobTitle }, matches: [], source: 'EMPTY_POOL' };
+    const compact = pool.map((c: any) => ({
+      id: String(c._id), name: c.fullName, yrs: c.totalExperienceYears, skills: (c.skills || []).slice(0, 15),
+      notice: c.noticePeriodDays, expCtc: c.expectedCtc, edu: c.education, loc: c.location,
+    }));
+    const ai = await this.deepseekJson(
+      `You are a recruiting match engine. Score each candidate against the job requirement. Return ONLY JSON: {"matches":[{"id":"<id>","score":0-100,"reason":"why they fit (skills/experience evidence)","gaps":"missing skill or concern"}]}. Max 12, ranked. Never invent candidates.`,
+      `Job requirement:\n${JSON.stringify({
+        jobTitle: req.jobTitle, requiredSkills: req.requiredSkills, preferredSkills: req.preferredSkills,
+        minExperienceYears: req.minExperienceYears, maxExperienceYears: req.maxExperienceYears,
+        education: req.educationRequirements, salaryRange: req.salaryRange, jd: String(req.jobDescriptionText || '').slice(0, 3000),
+      })}\n\nCandidate pool:\n${JSON.stringify(compact).slice(0, 24000)}`,
+    );
+    const byId = new Map(pool.map((c: any) => [String(c._id), c]));
+    let matches: any[] = [];
+    let source = 'AI';
+    if (ai?.matches?.length) {
+      matches = ai.matches.filter((m: any) => byId.has(String(m.id))).map((m: any) => ({
+        ...byId.get(String(m.id)), id: String(m.id),
+        aiScore: Math.max(0, Math.min(100, Math.round(Number(m.score) || 0))),
+        aiReason: String(m.reason || '').slice(0, 300), aiGaps: String(m.gaps || '').slice(0, 200),
+      }));
+    } else {
+      source = 'SKILL_OVERLAP_FALLBACK';
+      const reqSkills = [...(req.requiredSkills || []), ...(req.preferredSkills || [])].map((s) => s.toLowerCase());
+      matches = pool
+        .map((c: any) => {
+          const have = (c.skills || []).map((s: any) => s.toLowerCase());
+          const overlap = reqSkills.filter((s) => have.some((h: any) => h.includes(s) || s.includes(h)));
+          return {
+            ...c, id: String(c._id),
+            aiScore: reqSkills.length ? Math.round((overlap.length / reqSkills.length) * 100) : 0,
+            aiReason: `Skill overlap: ${overlap.join(', ') || 'none'}`, aiGaps: reqSkills.filter((s) => !overlap.includes(s)).slice(0, 5).join(', '),
+          };
+        })
+        .sort((a, b) => b.aiScore - a.aiScore)
+        .slice(0, 12);
+    }
+    return { requisition: { id: String(req._id), jobTitle: req.jobTitle, requisitionNumber: req.requisitionNumber }, matches, source };
+  }
+
+  // ---- talent collections ----
+
+  async listCollections(user: AuthUser) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    const rows = await this.collections.find().sort({ updatedAt: -1 }).lean();
+    return rows.map((r: any) => ({ ...r, id: String(r._id), count: (r.candidateIds || []).length }));
+  }
+
+  async saveCollection(user: AuthUser, dto: { id?: string; name: string; description?: string; candidateIds?: string[] }) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
+    if (!dto.name?.trim()) throw new BadRequestException('Collection name required');
+    const candidateIds = [...new Set(dto.candidateIds || [])];
+    if (dto.id) {
+      const doc = await this.collections.findByIdAndUpdate(
+        dto.id,
+        { $set: { name: dto.name.trim(), description: dto.description, candidateIds } },
+        { new: true },
+      );
+      if (!doc) throw new NotFoundException('Collection not found');
+      return { ...doc.toObject(), id: String(doc._id) };
+    }
+    const doc = await this.collections.create({
+      name: dto.name.trim(), description: dto.description, candidateIds,
+      createdByUserId: user.userId, createdBy: user.name,
+    });
+    return { ...doc.toObject(), id: String(doc._id) };
+  }
+
+  async deleteCollection(user: AuthUser, id: string) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
+    await this.collections.deleteOne({ _id: id });
+    return { deleted: true };
+  }
+
+  // ---- side-by-side comparison ----
+
+  async compareCandidates(user: AuthUser, ids: string[]) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    const clean = [...new Set(ids)].slice(0, 4);
+    if (clean.length < 2) throw new BadRequestException('Select 2-4 candidates to compare');
+    const docs = await this.candidates.find({ _id: { $in: clean } }).lean();
+    const apps = await this.apps.find({ candidateId: { $in: clean } }).lean();
+    const appIds = apps.map((a: any) => String(a._id));
+    const interviews = appIds.length ? await this.interviews.find({ applicationId: { $in: appIds } }).lean() : [];
+    return docs.map((d: any) => {
+      const myApps = apps.filter((a: any) => String(a.candidateId) === String(d._id));
+      const myAppIds = myApps.map((a: any) => String(a._id));
+      const myInterviews = interviews.filter((i: any) => myAppIds.includes(String(i.applicationId)));
+      const scored = myInterviews.filter((i: any) => i.feedback?.submittedAt);
+      const avg = (key: string) => {
+        const vals = scored.map((i: any) => i.feedback?.[key]).filter((v: any) => typeof v === 'number');
+        return vals.length ? Math.round((vals.reduce((s: number, v: number) => s + v, 0) / vals.length) * 10) / 10 : null;
+      };
+      const recs = scored.map((i: any) => i.feedback?.recommendation).filter(Boolean);
+      return {
+        id: String(d._id), fullName: d.fullName, email: d.email, location: d.location,
+        currentDesignation: d.currentDesignation, currentCompany: d.currentCompany,
+        totalExperienceYears: d.totalExperienceYears, skills: d.skills || [], education: d.education,
+        expectedCtc: d.expectedCtc, noticePeriodDays: d.noticePeriodDays,
+        applicationCount: myApps.length,
+        interviewCount: myInterviews.length,
+        avgRatings: { technicalSkills: avg('technicalSkills'), problemSolving: avg('problemSolving'), communication: avg('communication'), relevantExperience: avg('relevantExperience'), roleCompetency: avg('roleCompetency') },
+        recommendations: recs,
+        tags: d.tags || [], aiSummary: d.aiSummary,
+      };
+    });
   }
 
   // ---------------- applications + pipeline ----------------
@@ -313,6 +833,123 @@ export class RecruitmentService {
   }
 
   // ---------------- interviews ----------------
+
+  /** RFC 5545 ICS invite for an interview (30-120min duration, default 45). */
+  private buildIcs(opts: {
+    uid: string; start: Date; durationMinutes?: number; summary: string; location?: string;
+    description: string; organizerEmail: string; attendeeEmails: { name: string; email: string }[];
+    cancelled?: boolean;
+  }): string {
+    const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+    const end = new Date(opts.start.getTime() + Math.min(120, Math.max(15, opts.durationMinutes || 45)) * 60000);
+    const esc = (s: string) => String(s || '').replace(/([,;\\])/g, '\\$1').replace(/\n/g, '\\n');
+    return [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//Replaice Team HRMS//Interview Scheduling//EN',
+      'CALSCALE:GREGORIAN',
+      opts.cancelled ? 'METHOD:CANCEL' : 'METHOD:REQUEST',
+      'BEGIN:VEVENT',
+      `UID:${opts.uid}@hrms.replaice.co`,
+      `DTSTAMP:${stamp(new Date())}`,
+      `DTSTART:${stamp(opts.start)}`,
+      `DTEND:${stamp(end)}`,
+      `SUMMARY:${esc(opts.summary)}`,
+      ...(opts.location ? [`LOCATION:${esc(opts.location)}`] : []),
+      `DESCRIPTION:${esc(opts.description)}`,
+      `ORGANIZER;CN=Replaice HR:mailto:${opts.organizerEmail}`,
+      ...opts.attendeeEmails.map(
+        (a) => `ATTENDEE;CN=${esc(a.name)};ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION:mailto:${a.email}`,
+      ),
+      `STATUS:${opts.cancelled ? 'CANCELLED' : 'CONFIRMED'}`,
+      'END:VEVENT',
+      'END:VCALENDAR',
+    ].join('\r\n');
+  }
+
+  /** Email invitation with .ics attachment to interviewer + candidate via Beacon. */
+  private async sendInterviewInvitation(
+    user: AuthUser,
+    interviewId: string,
+    changeText = 'scheduled',
+    cancelled = false,
+  ) {
+    const iv = await this.interviews.findById(interviewId).lean();
+    if (!iv) return;
+    const app = await this.apps.findById(iv.applicationId).lean();
+    if (!app) return;
+    const [cand, req, interviewer] = await Promise.all([
+      this.candidates.findById(app.candidateId).lean(),
+      this.reqs.findById(app.requisitionId).lean(),
+      this.employees.findById(String(iv.interviewerEmployeeId)).catch(() => null),
+    ]);
+    const when = new Date(iv.scheduledAt).toLocaleString('en-IN', {
+      weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata',
+    });
+    const baseVars = {
+      candidateName: cand?.fullName || 'Candidate',
+      jobTitle: req?.jobTitle || '—',
+      roundName: iv.roundName,
+      scheduledAtText: when,
+      modeText: iv.mode === 'IN_PERSON' ? 'In person' : 'Online',
+      location: iv.meetingLinkOrLocation || '—',
+      interviewerName: (interviewer as any)?.fullName || '—',
+      instructions: iv.instructions || '',
+      changeText: cancelled ? 'cancelled' : changeText,
+      actionUrl: `${process.env.APP_PUBLIC_URL || 'http://localhost:5173'}/recruitment/interviews`,
+    };
+    const ics = this.buildIcs({
+      uid: `interview-${String(iv._id)}${cancelled ? '-cancel' : ''}`,
+      start: new Date(iv.scheduledAt),
+      summary: `Interview: ${cand?.fullName} — ${iv.roundName} (${req?.jobTitle || ''})`.trim(),
+      location: iv.meetingLinkOrLocation,
+      description: `${baseVars.jobTitle} · ${when} IST · interviewer ${baseVars.interviewerName}${iv.instructions ? ` · ${iv.instructions}` : ''}`,
+      organizerEmail: user.email,
+      attendeeEmails: [
+        ...(interviewer?.userId ? [{ name: baseVars.interviewerName, email: (interviewer as any).officialEmail || '' }] : []),
+        ...(cand?.email ? [{ name: baseVars.candidateName, email: cand.email }] : []),
+      ].filter((a) => a.email),
+      cancelled,
+    });
+    const key = this.s3.buildKey('resumes', `interview-${String(iv._id)}${cancelled ? '-cancel' : ''}.ics`, 'calendar');
+    await this.s3.putBuffer(key, Buffer.from(ics, 'utf8'), 'text/calendar');
+    const attachmentUrl = this.s3.storageAvailable() ? await this.s3.presignDownload(key, 86400) : undefined;
+    const actions: any[] = [];
+    if (interviewer?.userId) {
+      actions.push({
+        kind: 'email',
+        templateKey: 'interview_invitation',
+        to: [{ email: (interviewer as any).officialEmail || '', userId: String(interviewer.userId) }],
+        cc: [],
+        vars: { ...baseVars, recipientName: baseVars.interviewerName },
+        relatedEntityType: 'interview',
+        relatedEntityId: String(iv._id),
+        category: 'APPROVALS',
+        ...(attachmentUrl ? { attachments: [{ filename: 'interview-invite.ics', contentType: 'text/calendar', url: attachmentUrl }] } : {}),
+      });
+    }
+    if (cand?.email) {
+      actions.push({
+        kind: 'email',
+        templateKey: 'interview_invitation',
+        to: [{ email: cand.email }],
+        cc: [],
+        vars: { ...baseVars, recipientName: baseVars.candidateName },
+        relatedEntityType: 'interview',
+        relatedEntityId: String(iv._id),
+        category: 'APPROVALS',
+        ...(attachmentUrl ? { attachments: [{ filename: 'interview-invite.ics', contentType: 'text/calendar', url: attachmentUrl }] } : {}),
+      });
+    }
+    if (actions.length) {
+      await this.queue.emit(
+        'interview.invitation',
+        `${String(iv._id)}:${Date.now()}`,
+        actions,
+      ).catch((e) => this.logger.warn(`interview invitation emit: ${e.message}`));
+    }
+  }
+
   async scheduleInterview(user: AuthUser, dto: {
     applicationId: string; roundNumber: number; roundName: string;
     interviewerEmployeeId: string; scheduledAt: string; mode?: string; meetingLinkOrLocation?: string; instructions?: string;
@@ -342,13 +979,121 @@ export class RecruitmentService {
       ]);
     }
     await this.moveStage(user, dto.applicationId, 'INTERVIEW_SCHEDULED', `Round ${dto.roundNumber} scheduled`);
-    return doc;
+    // calendar invitation (.ics) to interviewer + candidate via Beacon
+    await this.sendInterviewInvitation(user, String(doc._id)).catch(() => undefined);
+    return { ...doc.toObject(), id: String(doc._id) };
   }
 
-  async listInterviews(user: AuthUser) {
+  /** Reschedule / relocate / reassign an upcoming interview; re-sends the calendar invite. */
+  async updateInterview(user: AuthUser, id: string, patch: any) {
+    if (!isHR(user)) throw new ForbiddenException('HR only');
+    const doc = await this.interviews.findById(id);
+    if (!doc) throw new NotFoundException('Interview not found');
+    if (!['SCHEDULED', 'NO_SHOW'].includes(doc.status)) {
+      throw new BadRequestException(`Cannot reschedule a ${doc.status} interview`);
+    }
+    if (patch.scheduledAt) {
+      const when = new Date(patch.scheduledAt);
+      if (isNaN(when.getTime())) throw new BadRequestException('Invalid date');
+      const clash = await this.interviews.findOne({
+        _id: { $ne: doc._id },
+        interviewerEmployeeId: patch.interviewerEmployeeId || doc.interviewerEmployeeId,
+        scheduledAt: when,
+        status: { $nin: ['CANCELLED'] },
+      });
+      if (clash) throw new BadRequestException('Interviewer already has an interview at this time');
+      doc.scheduledAt = when;
+    }
+    for (const k of ['roundName', 'mode', 'meetingLinkOrLocation', 'instructions', 'interviewerEmployeeId'] as const) {
+      if (patch[k] !== undefined) (doc as any)[k] = patch[k];
+    }
+    await doc.save();
+    await this.audit.log({ actorId: user.userId, action: 'INTERVIEW.UPDATED', entity: 'interviews', entityId: id, after: patch });
+    const emp = await this.employees.findById(String(doc.interviewerEmployeeId)).catch(() => null);
+    if (emp?.userId) {
+      await this.queue.emit('interview.rescheduled', `${id}:${Date.now()}`, [
+        {
+          kind: 'inApp',
+          userId: emp.userId,
+          title: '🗓️ Interview rescheduled',
+          message: `${doc.roundName} — ${new Date(doc.scheduledAt).toLocaleString('en-IN')}`,
+          category: 'APPROVALS',
+          actionUrl: '/recruitment/interviews',
+          relatedEntityType: 'interview',
+          relatedEntityId: id,
+        },
+      ]).catch(() => undefined);
+    }
+    await this.sendInterviewInvitation(user, id, 'rescheduled').catch(() => undefined);
+    return { ...doc.toObject(), id: String(doc._id) };
+  }
+
+  async cancelInterview(user: AuthUser, id: string, reason?: string) {
+    if (!isHR(user)) throw new ForbiddenException('HR only');
+    const doc = await this.interviews.findByIdAndUpdate(
+      id, { $set: { status: 'CANCELLED', decision: `CANCELLED: ${reason || 'no reason given'}` } }, { new: true },
+    );
+    if (!doc) throw new NotFoundException('Interview not found');
+    await this.audit.log({ actorId: user.userId, action: 'INTERVIEW.CANCELLED', entity: 'interviews', entityId: id, after: { reason } });
+    const emp = await this.employees.findById(String(doc.interviewerEmployeeId)).catch(() => null);
+    if (emp?.userId) {
+      await this.queue.emit('interview.cancelled', `${id}:${Date.now()}`, [
+        {
+          kind: 'inApp',
+          userId: emp.userId,
+          title: '🚫 Interview cancelled',
+          message: `${doc.roundName}${reason ? ` — ${reason}` : ''}`,
+          category: 'APPROVALS',
+          actionUrl: '/recruitment/interviews',
+          relatedEntityType: 'interview',
+          relatedEntityId: id,
+        },
+      ]).catch(() => undefined);
+    }
+    await this.sendInterviewInvitation(user, id, 'cancelled', true).catch(() => undefined);
+    return { ...doc.toObject(), id: String(doc._id) };
+  }
+
+  /** Re-send the calendar invitation manually (e.g. lost email). */
+  async resendInvitation(user: AuthUser, id: string) {
+    if (!isHR(user)) throw new ForbiddenException('HR only');
+    const doc = await this.interviews.findById(id);
+    if (!doc) throw new NotFoundException('Interview not found');
+    if (doc.status === 'CANCELLED') throw new BadRequestException('Interview is cancelled');
+    await this.sendInterviewInvitation(user, id, 'scheduled (reminder)');
+    return { sent: true };
+  }
+
+  /** Applications eligible for interview scheduling (feeds the schedule dialog). */
+  async schedulableApplications(user: AuthUser) {
+    if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or hiring manager only');
+    const apps = await this.apps.find({
+      currentStage: { $in: ['SOURCED', 'APPLIED', 'SCREENING', 'SHORTLISTED', 'INTERVIEW_SCHEDULED', 'INTERVIEW_IN_PROGRESS'] },
+    }).lean();
+    const candIds = apps.map((a: any) => String(a.candidateId));
+    const reqIds = [...new Set(apps.map((a: any) => String(a.requisitionId)))];
+    const [cands, reqs] = await Promise.all([
+      candIds.length ? this.candidates.find({ _id: { $in: candIds } }, { fullName: 1 }).lean() : [],
+      reqIds.length ? this.reqs.find({ _id: { $in: reqIds } }, { jobTitle: 1, requisitionNumber: 1 }).lean() : [],
+    ]);
+    return apps.map((a: any) => ({
+      id: String(a._id),
+      candidateName: cands.find((c: any) => String(c._id) === String(a.candidateId))?.fullName || 'Unknown',
+      jobTitle: reqs.find((r: any) => String(r._id) === String(a.requisitionId))?.jobTitle,
+      requisitionNumber: reqs.find((r: any) => String(r._id) === String(a.requisitionId))?.requisitionNumber,
+      currentStage: a.currentStage,
+    }));
+  }
+
+  async listInterviews(user: AuthUser, from?: string, to?: string) {
     const isInterviewer = user.employeeId;
     const q: any = isHR(user) ? {} : { interviewerEmployeeId: isInterviewer };
-    const rows = await this.interviews.find(q).sort({ scheduledAt: 1 }).limit(100).lean();
+    if (from || to) {
+      q.scheduledAt = {};
+      if (from) q.scheduledAt.$gte = new Date(from);
+      if (to) q.scheduledAt.$lte = new Date(to);
+    }
+    const rows = await this.interviews.find(q).sort({ scheduledAt: 1 }).limit(300).lean();
     const appIds = [...new Set(rows.map((r: any) => String(r.applicationId)))];
     const apps = await this.apps.find({ _id: { $in: appIds } }).lean();
     const candIds = apps.map((a: any) => String(a.candidateId));

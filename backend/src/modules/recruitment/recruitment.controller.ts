@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UploadedFiles, UseInterceptors } from '@nestjs/common';
+import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { RecruitmentService } from './recruitment.service';
 import { AuthUser } from '../../common/constants';
@@ -74,6 +75,74 @@ export class RecruitmentController {
     return this.svc.attachResume(user, id, dto);
   }
 
+  // ---------------- talent pool intelligence ----------------
+
+  @Get('talent/dashboard')
+  talentDashboard(@CurrentUser() user: AuthUser) {
+    return this.svc.talentDashboard(user);
+  }
+
+  @Get('talent/candidates')
+  searchCandidates(@CurrentUser() user: AuthUser, @Query() q: any) {
+    return this.svc.searchCandidates(user, q);
+  }
+
+  @Post('talent/candidates/upload-resumes')
+  @UseInterceptors(FilesInterceptor('files', 10, { limits: { fileSize: 10 * 1024 * 1024 } }))
+  uploadResumes(@CurrentUser() user: AuthUser, @UploadedFiles() files: Express.Multer.File[]) {
+    return this.svc.uploadResumes(user, files);
+  }
+
+  @Post('talent/search')
+  aiSearch(@CurrentUser() user: AuthUser, @Body() dto: { query: string }) {
+    return this.svc.aiSearch(user, dto.query);
+  }
+
+  @Post('talent/match-requisition')
+  aiMatch(@CurrentUser() user: AuthUser, @Body() dto: { requisitionId: string }) {
+    return this.svc.aiMatchRequisition(user, dto.requisitionId);
+  }
+
+  @Patch('candidates/:id')
+  updateCandidate(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() patch: Record<string, any>) {
+    return this.svc.updateCandidate(user, id, patch);
+  }
+
+  @Post('candidates/:id/note')
+  addNote(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { text: string }) {
+    return this.svc.addCandidateNote(user, id, dto.text);
+  }
+
+  @Post('candidates/:id/bookmark')
+  toggleBookmark(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.toggleBookmark(user, id);
+  }
+
+  @Get('candidates/:id/resume-url')
+  resumeUrl(@CurrentUser() user: AuthUser, @Param('id') id: string, @Query('version') version?: string) {
+    return this.svc.resumeUrl(user, id, version != null ? Number(version) : undefined);
+  }
+
+  @Get('talent/collections')
+  listCollections(@CurrentUser() user: AuthUser) {
+    return this.svc.listCollections(user);
+  }
+
+  @Post('talent/collections')
+  saveCollection(@CurrentUser() user: AuthUser, @Body() dto: { id?: string; name: string; description?: string; candidateIds?: string[] }) {
+    return this.svc.saveCollection(user, dto);
+  }
+
+  @Delete('talent/collections/:id')
+  deleteCollection(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.deleteCollection(user, id);
+  }
+
+  @Post('talent/compare')
+  compare(@CurrentUser() user: AuthUser, @Body() dto: { ids: string[] }) {
+    return this.svc.compareCandidates(user, dto.ids);
+  }
+
   // applications / pipeline
   @Post('requisitions/:id/applications')
   addApplication(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { candidateId: string }) {
@@ -97,8 +166,28 @@ export class RecruitmentController {
   }
 
   @Get('interviews')
-  interviews(@CurrentUser() user: AuthUser) {
-    return this.svc.listInterviews(user);
+  interviews(@CurrentUser() user: AuthUser, @Query('from') from?: string, @Query('to') to?: string) {
+    return this.svc.listInterviews(user, from, to);
+  }
+
+  @Get('interviews/schedulable')
+  schedulable(@CurrentUser() user: AuthUser) {
+    return this.svc.schedulableApplications(user);
+  }
+
+  @Patch('interviews/:id')
+  updateInterview(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() patch: Record<string, any>) {
+    return this.svc.updateInterview(user, id, patch);
+  }
+
+  @Post('interviews/:id/cancel')
+  cancelInterview(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { reason?: string }) {
+    return this.svc.cancelInterview(user, id, dto?.reason);
+  }
+
+  @Post('interviews/:id/resend-invite')
+  resendInvite(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.resendInvitation(user, id);
   }
 
   @Post('interviews/:id/feedback')

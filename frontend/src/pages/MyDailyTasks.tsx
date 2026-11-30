@@ -251,6 +251,7 @@ export default function MyDailyTasksPage() {
       }
     >
       <Stack spacing={3}>
+        {feedback.node}
         {/* ---------- header: date navigation + views ---------- */}
         <Paper variant="outlined" sx={{ p: 2, borderRadius: 3 }}>
           <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} alignItems={{ md: 'center' }} justifyContent="space-between">
@@ -529,6 +530,7 @@ function CreateTaskDrawer({ open, onClose, canAssign, date, onSaved }: any) {
   return (
     <Drawer open={open} onClose={onClose} anchor="right" sx={{ '& .MuiDrawer-paper': { width: { xs: '100%', sm: 480 }, p: 3 } }}>
       <Stack spacing={2} sx={{ p: 1 }}>
+        {feedback.node}
         <Typography variant="h6" fontWeight={800}>{canAssign ? 'Create / Assign Task' : 'New Task'}</Typography>
         <TextField label="Task title *" value={form.title} onChange={set('title')} />
         <TextField label="Description" value={form.description} onChange={set('description')} multiline minRows={2} />

@@ -6,7 +6,7 @@ import { S3Service } from './s3.service';
 class PresignDto {
   @IsString() @MaxLength(200) fileName: string;
   @IsString() contentType: string;
-  @IsIn(['documents', 'invoices', 'avatars', 'policies', 'attachments', 'tickets'])
+  @IsIn(['documents', 'invoices', 'avatars', 'policies', 'attachments', 'tickets', 'resumes'])
   purpose: string;
   @IsOptional() @IsString() context?: string;
 }

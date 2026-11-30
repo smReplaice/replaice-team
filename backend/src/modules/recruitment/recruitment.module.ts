@@ -11,6 +11,8 @@ import {
   OfferSchema,
   Requisition,
   RequisitionSchema,
+  TalentCollection,
+  TalentCollectionSchema,
 } from './recruitment.schema';
 import { RecruitmentService } from './recruitment.service';
 import { RecruitmentController } from './recruitment.controller';
@@ -26,6 +28,7 @@ import { UsersModule } from '../users/users.module';
       { name: CandidateApplication.name, schema: CandidateApplicationSchema },
       { name: Interview.name, schema: InterviewSchema },
       { name: Offer.name, schema: OfferSchema },
+      { name: TalentCollection.name, schema: TalentCollectionSchema },
     ]),
     EmployeesModule,
     OnboardingModule,

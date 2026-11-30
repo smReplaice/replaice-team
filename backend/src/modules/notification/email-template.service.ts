@@ -115,6 +115,25 @@ ${cta('{{actionUrl}}', 'Open my documents')}`,
 ${cta('{{actionUrl}}', 'Review in approval inbox')}`,
   },
   {
+    templateKey: 'interview_invitation',
+    name: 'Interview Invitation',
+    subject: '🗓️ Interview: {{candidateName}} — {{roundName}} ({{scheduledAtText}})',
+    variables: ['candidateName', 'jobTitle', 'roundName', 'scheduledAtText', 'modeText', 'location', 'interviewerName', 'instructions', V.actionUrl],
+    html: `<p>Hi {{recipientName}},</p>
+<p>An interview has been {{changeText}}. A calendar invitation (.ics) is attached — open it to add the event to your calendar.</p>
+<table role="presentation" style="border-collapse:collapse;margin:12px 0">
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">Candidate</td><td style="padding:4px 0"><strong>{{candidateName}}</strong></td></tr>
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">Role</td><td style="padding:4px 0">{{jobTitle}}</td></tr>
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">Round</td><td style="padding:4px 0">{{roundName}}</td></tr>
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">When</td><td style="padding:4px 0">{{scheduledAtText}} (IST)</td></tr>
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">Mode</td><td style="padding:4px 0">{{modeText}}</td></tr>
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">Where</td><td style="padding:4px 0">{{location}}</td></tr>
+  <tr><td style="padding:4px 12px 4px 0;color:#475569">Interviewer</td><td style="padding:4px 0">{{interviewerName}}</td></tr>
+</table>
+<p style="color:#475569">{{instructions}}</p>
+${cta('{{actionUrl}}', 'View in Replaice Team')}`,
+  },
+  {
     templateKey: 'leave_approval',
     name: 'Leave Approval',
     subject: 'Leave approved — {{startDate}} to {{endDate}}',
