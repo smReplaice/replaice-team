@@ -13,6 +13,7 @@ import ListIcon from '@mui/icons-material/ViewList';
 import MarkEmailReadIcon from '@mui/icons-material/MarkEmailRead';
 import { api, apiError } from '../api/client';
 import { Page, StatCard, StatusChip, useFeedback } from '../components/ui';
+import { ScheduleInterviewDialog, InterviewFeedbackDialog } from '../components/recruitment';
 import { useAuth } from '../store/auth';
 
 const TZ = 'Asia/Kolkata';
@@ -41,6 +42,7 @@ export default function InterviewCalendarPage() {
   const [view, setView] = useState<'calendar' | 'list'>('calendar');
   const [selectedDay, setSelectedDay] = useState<string>(ymd(new Date()));
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [scheduleApp, setScheduleApp] = useState<string | null>(null);
   const [editIv, setEditIv] = useState<Iv | null>(null);
   const [fbFor, setFbFor] = useState<Iv | null>(null);
   const [menuFor, setMenuFor] = useState<{ anchor: any; iv: Iv } | null>(null);
@@ -267,167 +269,36 @@ export default function InterviewCalendarPage() {
         }}>Decision: reject</MenuItem>
       </Menu>
 
-      {scheduleOpen && <ScheduleDialog onClose={() => setScheduleOpen(false)} onSaved={() => { setScheduleOpen(false); invalidate(); }} />}
-      {editIv && <ScheduleDialog existing={editIv} onClose={() => setEditIv(null)} onSaved={() => { setEditIv(null); invalidate(); }} />}
-      {fbFor && <FeedbackDialog iv={fbFor} onClose={() => setFbFor(null)} onSaved={() => { setFbFor(null); invalidate(); }} />}
+      {scheduleOpen && <AppPickerDialog onClose={() => setScheduleOpen(false)} onPicked={(appId) => { setScheduleApp(appId); }} />}
+      {scheduleApp && <ScheduleInterviewDialog applicationId={scheduleApp} onClose={() => { setScheduleApp(null); setScheduleOpen(false); }} onSaved={() => { setScheduleApp(null); invalidate(); }} />}
+      {editIv && <ScheduleInterviewDialog existing={editIv} onClose={() => setEditIv(null)} onSaved={() => { setEditIv(null); invalidate(); }} />}
+      {fbFor && <InterviewFeedbackDialog iv={fbFor} onClose={() => setFbFor(null)} onSaved={() => { setFbFor(null); invalidate(); }} />}
     </Page>
   );
 }
 
-// ================= schedule / reschedule dialog =================
 
-function ScheduleDialog({ existing, onClose, onSaved }: { existing?: Iv; onClose: () => void; onSaved: () => void }) {
-  const feedback = useFeedback();
-  const { data: schedulable } = useQuery({
-    queryKey: ['schedulable-apps'],
-    queryFn: () => api.get('/recruitment/interviews/schedulable').then((r) => r.data),
-    enabled: !existing,
-  });
-  const { data: employees } = useQuery({
-    queryKey: ['interviewers'],
-    queryFn: () => api.get('/employees').then((r) => r.data),
-  });
-  const [form, setForm] = useState<any>({
-    applicationId: '',
-    roundNumber: String(existing?.roundNumber ?? 1),
-    roundName: existing?.roundName ?? 'Technical Interview',
-    interviewerEmployeeId: existing ? '' : '',
-    scheduledAt: existing ? new Date(new Date(existing.scheduledAt).getTime() - new Date(existing.scheduledAt).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '',
-    mode: existing?.mode ?? 'ONLINE',
-    meetingLinkOrLocation: existing?.meetingLinkOrLocation ?? '',
-    instructions: existing?.instructions ?? '',
-  });
-
-  const save = useMutation({
-    mutationFn: () => {
-      const body = {
-        ...form,
-        roundNumber: Number(form.roundNumber),
-        scheduledAt: new Date(form.scheduledAt).toISOString(),
-      };
-      return existing
-        ? api.patch(`/recruitment/interviews/${existing.id}`, body)
-        : api.post('/recruitment/interviews', body);
-    },
-    onSuccess: () => {
-      feedback.show(existing ? 'Interview rescheduled — new invite sent 📧' : 'Interview scheduled — invitations sent 📧');
-      onSaved();
-    },
-    onError: (e) => feedback.show(apiError(e), true),
-  });
-
-  const eligibleEmployees = (employees || []).filter((e: any) => e.status !== 'EXITED');
-
+// pick which pipeline to schedule against (kept local: only this screen needs it)
+function AppPickerDialog({ onClose, onPicked }: { onClose: () => void; onPicked: (appId: string) => void }) {
+  const { data } = useQuery({ queryKey: ['schedulable-apps'], queryFn: () => api.get('/recruitment/interviews/schedulable').then((r) => r.data) });
   return (
-    <Dialog open onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>{existing ? `Reschedule — R${existing.roundNumber}: ${existing.roundName}` : 'Schedule interview'}</DialogTitle>
+    <Dialog open onClose={onClose} maxWidth="xs" fullWidth>
+      <DialogTitle>Schedule interview for which candidate?</DialogTitle>
       <DialogContent>
-        {feedback.node}
-        <Stack spacing={2} sx={{ mt: 1 }}>
-          {!existing && (
-            <TextField
-              select required label="Candidate / pipeline" value={form.applicationId}
-              onChange={(e) => setForm({ ...form, applicationId: e.target.value })}
-              helperText="Only active pipelines are listed"
-            >
-              {(schedulable || []).map((a: any) => (
-                <MenuItem key={a.id} value={a.id}>
-                  {a.candidateName} — {a.jobTitle} ({a.requisitionNumber}, {pretty(a.currentStage)})
-                </MenuItem>
-              ))}
-              {!(schedulable || []).length && <MenuItem disabled value="">No active pipelines — add candidates to a requisition first</MenuItem>}
-            </TextField>
-          )}
-          <Grid container spacing={1.5}>
-            <Grid item xs={4}><TextField label="Round #" type="number" value={form.roundNumber} onChange={(e) => setForm({ ...form, roundNumber: e.target.value })} fullWidth /></Grid>
-            <Grid item xs={8}><TextField label="Round name" value={form.roundName} onChange={(e) => setForm({ ...form, roundName: e.target.value })} fullWidth /></Grid>
-          </Grid>
-          <TextField
-            select required label="Interviewer" value={form.interviewerEmployeeId}
-            onChange={(e) => setForm({ ...form, interviewerEmployeeId: e.target.value })}
-            helperText={existing ? 'Leave unchanged to keep the current interviewer' : undefined}
-          >
-            {eligibleEmployees.map((e: any) => (
-              <MenuItem key={e.id} value={e.id}>{e.fullName} — {e.designation || ''}</MenuItem>
-            ))}
-          </TextField>
-          <TextField
-            label="Date & time (IST)" type="datetime-local" required value={form.scheduledAt}
-            onChange={(e) => setForm({ ...form, scheduledAt: e.target.value })} InputLabelProps={{ shrink: true }}
-          />
-          <TextField select label="Mode" value={form.mode} onChange={(e) => setForm({ ...form, mode: e.target.value })}>
-            <MenuItem value="ONLINE">Online</MenuItem>
-            <MenuItem value="IN_PERSON">In person</MenuItem>
-          </TextField>
-          <TextField label={form.mode === 'ONLINE' ? 'Meeting link' : 'Location'} value={form.meetingLinkOrLocation} onChange={(e) => setForm({ ...form, meetingLinkOrLocation: e.target.value })} />
-          <TextField label="Instructions (included in the invite)" multiline minRows={2} value={form.instructions} onChange={(e) => setForm({ ...form, instructions: e.target.value })} />
-          <Alert severity="info" sx={{ borderRadius: 2 }}>
-            A calendar invitation (.ics) is emailed to the interviewer and the candidate on save.
+        {(data || []).length === 0 && (
+          <Alert severity="info" sx={{ borderRadius: 2, mt: 1 }}>
+            No candidates are in an active pipeline yet. Add candidates to an open role in the Recruitment workspace first.
           </Alert>
-        </Stack>
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button
-          variant="contained"
-          disabled={save.isPending || !form.scheduledAt || (!existing && (!form.applicationId || !form.interviewerEmployeeId)) || (existing && !form.interviewerEmployeeId && !existing.interviewerEmployeeId)}
-          onClick={() => {
-            if (existing && !form.interviewerEmployeeId) delete form.interviewerEmployeeId;
-            save.mutate();
-          }}
-        >
-          {save.isPending ? 'Saving…' : existing ? 'Reschedule & re-invite' : 'Schedule & invite'}
-        </Button>
-      </DialogActions>
-    </Dialog>
-  );
-}
-
-// ================= feedback dialog =================
-
-function FeedbackDialog({ iv, onClose, onSaved }: { iv: Iv; onClose: () => void; onSaved: () => void }) {
-  const feedback = useFeedback();
-  const [form, setForm] = useState<any>({
-    technicalSkills: 3, problemSolving: 3, communication: 3, relevantExperience: 3, roleCompetency: 3,
-    strengths: '', concerns: '', recommendation: 'HOLD', comments: '',
-  });
-  const save = useMutation({
-    mutationFn: () => api.post(`/recruitment/interviews/${iv.id}/feedback`, form),
-    onSuccess: () => { feedback.show('Feedback submitted — HR and the hiring manager have been notified'); onSaved(); },
-    onError: (e) => feedback.show(apiError(e), true),
-  });
-  const FIELDS = [
-    ['technicalSkills', 'Technical skills'], ['problemSolving', 'Problem solving'], ['communication', 'Communication'],
-    ['relevantExperience', 'Relevant experience'], ['roleCompetency', 'Role competency'],
-  ] as const;
-  return (
-    <Dialog open onClose={onClose} maxWidth="sm" fullWidth>
-      <DialogTitle>Feedback — {iv.candidate?.fullName} · R{iv.roundNumber}: {iv.roundName}</DialogTitle>
-      <DialogContent>
-        {feedback.node}
-        <Stack spacing={2} sx={{ mt: 1 }}>
-          {FIELDS.map(([key, label]) => (
-            <Stack key={key} direction="row" spacing={2} alignItems="center">
-              <Typography variant="body2" sx={{ width: 170 }}>{label}</Typography>
-              <Rating
-                value={form[key] / 2} precision={0.5}
-                onChange={(_, v) => setForm({ ...form, [key]: Math.round((v || 0) * 2) })}
-              />
-              <Typography variant="caption" color="text.secondary">{form[key]}/10</Typography>
-            </Stack>
+        )}
+        <Stack spacing={0.5} sx={{ mt: 1 }}>
+          {(data || []).map((a: any) => (
+            <Button key={a.id} onClick={() => onPicked(a.id)} variant="outlined" sx={{ justifyContent: 'space-between' }}>
+              {a.candidateName} — {a.jobTitle}
+            </Button>
           ))}
-          <TextField select label="Recommendation" value={form.recommendation} onChange={(e) => setForm({ ...form, recommendation: e.target.value })}>
-            {['STRONG_HIRE', 'HIRE', 'HOLD', 'NO_HIRE'].map((r) => <MenuItem key={r} value={r}>{pretty(r)}</MenuItem>)}
-          </TextField>
-          <TextField label="Strengths" multiline minRows={2} value={form.strengths} onChange={(e) => setForm({ ...form, strengths: e.target.value })} />
-          <TextField label="Concerns" multiline minRows={2} value={form.concerns} onChange={(e) => setForm({ ...form, concerns: e.target.value })} />
-          <TextField label="Additional comments" multiline minRows={2} value={form.comments} onChange={(e) => setForm({ ...form, comments: e.target.value })} />
         </Stack>
       </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button variant="contained" disabled={save.isPending} onClick={() => save.mutate()}>Submit feedback</Button>
-      </DialogActions>
+      <DialogActions><Button onClick={onClose}>Cancel</Button></DialogActions>
     </Dialog>
   );
 }

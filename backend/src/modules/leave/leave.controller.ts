@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsBoolean, IsDateString, IsOptional, IsString, MinLength } from 'class-validator';
 import { LeaveService } from './leave.service';
@@ -103,6 +104,61 @@ export class LeaveController {
   @Roles('HR_ADMIN', 'SUPER_ADMIN')
   balances() {
     return this.svc.allBalances();
+  }
+
+  @Get('ledger')
+  ledger(@CurrentUser() user: AuthUser, @Query('employeeId') employeeId?: string) {
+    return this.svc.ledgerFor(user, employeeId);
+  }
+
+  @Get('balance-dashboard')
+  balanceDashboard(@CurrentUser() user: AuthUser, @Query('employeeId') employeeId?: string) {
+    return this.svc.balanceDashboard(user, employeeId);
+  }
+
+  @Post('accrual/attendance')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  runAttendanceAccrual(@CurrentUser() user: AuthUser) {
+    return this.svc.runAttendanceAccrual(user.userId);
+  }
+
+  // ---------------- historical leave regularization ----------------
+
+  @Post('historical/preview-file')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024 } }))
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  previewFile(@CurrentUser() user: AuthUser, @UploadedFile() file: Express.Multer.File) {
+    return this.svc.previewHistoricalFile(user, file);
+  }
+
+  @Post('historical/preview')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  previewRows(@CurrentUser() user: AuthUser, @Body() dto: { rows: any[] }) {
+    return this.svc.previewHistorical(user, dto.rows);
+  }
+
+  @Post('historical/confirm')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  confirm(@CurrentUser() user: AuthUser, @Body() dto: { rows: any[] }) {
+    return this.svc.confirmHistorical(user, dto.rows);
+  }
+
+  @Get('historical')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  listHistorical(@CurrentUser() user: AuthUser, @Query('employeeId') employeeId?: string) {
+    return this.svc.listHistorical(user, employeeId);
+  }
+
+  @Post('historical/:id/reverse')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  reverse(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { reason: string }) {
+    return this.svc.reverseHistorical(user, id, dto.reason);
+  }
+
+  @Get('encashment')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  encashment(@CurrentUser() user: AuthUser, @Query('employeeId') employeeId: string) {
+    return this.svc.encashment(user, employeeId);
   }
 
   @Get('requests')

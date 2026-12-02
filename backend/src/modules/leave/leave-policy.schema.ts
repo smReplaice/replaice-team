@@ -54,3 +54,13 @@ export class SandwichLeaveRecord {
 }
 export type SandwichLeaveRecordDocument = HydratedDocument<SandwichLeaveRecord>;
 export const SandwichLeaveRecordSchema = SchemaFactory.createForClass(SandwichLeaveRecord);
+
+/** Read-only view of the offboarding module's resignation state (leave restrictions). */
+@Schema({ collection: 'resignations' })
+export class ResignationRef {
+  @Prop({ index: true }) employeeId: string;
+  @Prop() status?: string;
+  @Prop() lastWorkingDay?: string;
+}
+export type ResignationRefDocument = HydratedDocument<ResignationRef>;
+export const ResignationRefSchema = SchemaFactory.createForClass(ResignationRef);

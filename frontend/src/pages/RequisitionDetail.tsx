@@ -20,6 +20,7 @@ import {
 import { api, apiError } from '../api/client';
 import { Page, StatusChip, fmtDate, useFeedback, prettyStatus, Loading } from '../components/ui';
 import { useAuth } from '../store/auth';
+import { ScheduleInterviewDialog, InterviewFeedbackDialog, OfferDialog, CandidateProfileDrawer } from '../components/recruitment';
 
 const STAGES = [
   'SOURCED', 'APPLIED', 'SCREENING', 'SHORTLISTED', 'INTERVIEW_SCHEDULED',
@@ -38,12 +39,10 @@ export default function RequisitionDetailPage() {
   const feedback = useFeedback();
   const [addOpen, setAddOpen] = useState(false);
   const [candForm, setCandForm] = useState({ fullName: '', email: '', phone: '', skills: '', totalExperienceYears: '', source: 'JOB_PORTAL' });
-  const [ivForm, setIvForm] = useState({ roundNumber: '1', roundName: 'Technical Interview', interviewerEmployeeId: '', scheduledAt: '', mode: 'ONLINE', meetingLinkOrLocation: '' });
-  const [ivFor, setIvFor] = useState<string | null>(null);
+  const [ivFor, setIvFor] = useState<{ appId: string; app: any } | null>(null);
+  const [profileFor, setProfileFor] = useState<string | null>(null);
   const [fbFor, setFbFor] = useState<any | null>(null);
-  const [fbForm, setFbForm] = useState({ technicalSkills: '4', problemSolving: '4', communication: '4', relevantExperience: '4', roleCompetency: '4', strengths: '', concerns: '', recommendation: 'HIRE', comments: '' });
   const [offerFor, setOfferFor] = useState<string | null>(null);
-  const [offerForm, setOfferForm] = useState({ annualCtc: '', designation: '', joiningDate: '' });
 
   const { data: req, isLoading } = useQuery({
     queryKey: ['rec-req', id],
@@ -92,38 +91,10 @@ export default function RequisitionDetailPage() {
     },
     onError: (e) => feedback.show(apiError(e), true),
   });
-  const scheduleIv = useMutation({
-    mutationFn: () => api.post('/recruitment/interviews', { ...ivForm, roundNumber: Number(ivForm.roundNumber), applicationId: ivFor }),
-    onSuccess: () => { feedback.show('Interview scheduled'); setIvFor(null); invalidate(); },
-    onError: (e) => feedback.show(apiError(e), true),
-  });
-  const submitFb = useMutation({
-    mutationFn: () =>
-      api.post(`/recruitment/interviews/${fbFor.id}/feedback`, {
-        ...fbForm,
-        technicalSkills: Number(fbForm.technicalSkills), problemSolving: Number(fbForm.problemSolving),
-        communication: Number(fbForm.communication), relevantExperience: Number(fbForm.relevantExperience),
-        roleCompetency: Number(fbForm.roleCompetency),
-      }),
-    onSuccess: () => { feedback.show('Feedback submitted'); setFbFor(null); invalidate(); },
-    onError: (e) => feedback.show(apiError(e), true),
-  });
   const decide = useMutation({
     mutationFn: ({ ivId, decision }: { ivId: string; decision: string }) =>
       api.post(`/recruitment/interviews/${ivId}/decision`, { decision }),
     onSuccess: () => { feedback.show('Decision recorded'); invalidate(); },
-    onError: (e) => feedback.show(apiError(e), true),
-  });
-  const createOffer = useMutation({
-    mutationFn: () => api.post('/recruitment/offers', { ...offerForm, annualCtc: Number(offerForm.annualCtc), applicationId: offerFor }),
-    onSuccess: async (r) => {
-      const oid = r.data.id || r.data._id;
-      await api.post(`/recruitment/offers/${oid}/action`, { action: 'APPROVE', comment: 'Director approval' });
-      await api.post(`/recruitment/offers/${oid}/action`, { action: 'SEND' });
-      feedback.show('Offer approved & sent');
-      setOfferFor(null);
-      invalidate();
-    },
     onError: (e) => feedback.show(apiError(e), true),
   });
   const acceptOffer = useMutation({
@@ -148,6 +119,11 @@ export default function RequisitionDetailPage() {
   if (isLoading || !req) return <Loading label="Loading requisition…" />;
 
   const byStage = (stage: string) => (pipeline || []).filter((a: any) => a.currentStage === stage);
+  const nextPlanRoundFor = (entry: { appId: string; app: any }) => {
+    const plan = (req?.interviewPlan || []).slice().sort((a: any, b: any) => (a.roundNumber || 0) - (b.roundNumber || 0));
+    const done = entry.app?.interviewProgress?.completedRounds ?? 0;
+    return plan[done] || plan[0] || null;
+  };
 
   return (
     <Page
@@ -186,14 +162,37 @@ export default function RequisitionDetailPage() {
                 <Typography variant="caption" fontWeight={800} color="text.secondary">
                   {prettyStatus(stage)} ({byStage(stage).length})
                 </Typography>
+                {byStage(stage).length === 0 && (
+                  <Typography variant="caption" sx={{ fontSize: 10, color: 'text.disabled' }}>
+                    {stage === 'SOURCED' && 'Add or source candidates to begin'}
+                    {stage === 'SHORTLISTED' && 'Screening outcomes land here'}
+                    {stage === 'INTERVIEW_SCHEDULED' && 'Book interviews from Shortlisted'}
+                    {stage === 'SELECTED' && 'Mark hires after final rounds'}
+                    {stage === 'OFFER_SENT' && 'Offers awaiting response'}
+                    {stage === 'OFFER_ACCEPTED' && 'Ready to convert to employee'}
+                    {!['SOURCED', 'SHORTLISTED', 'INTERVIEW_SCHEDULED', 'SELECTED', 'OFFER_SENT', 'OFFER_ACCEPTED'].includes(stage) && '—'}
+                  </Typography>
+                )}
                 {byStage(stage).map((a: any) => (
-                  <Card key={a.id || a._id} sx={{ p: 1.25, cursor: 'pointer' }} onClick={() => nav(`/recruitment/candidates/${a.candidateId}`)}>
+                  <Card key={a.id || a._id} sx={{ p: 1.25, cursor: 'pointer' }} onClick={() => setProfileFor(String(a.candidateId))}>
                     <Typography variant="body2" fontWeight={700} noWrap>
                       {a.candidate?.fullName}
                     </Typography>
                     <Typography variant="caption" color="text.secondary" noWrap display="block">
                       {a.candidate?.currentDesignation || `${a.candidate?.totalExperienceYears ?? '—'}y exp`}
                     </Typography>
+                    {(a.interviewProgress?.totalPlannedRounds || 0) > 0 && (
+                      <Typography variant="caption" display="block" color="text.secondary">
+                        🗓️ {a.interviewProgress.completedRounds}/{a.interviewProgress.totalPlannedRounds} rounds{a.interviewProgress.pendingFeedback ? ` · ${a.interviewProgress.pendingFeedback} feedback due` : ''}
+                      </Typography>
+                    )}
+                    {a.owners?.recruiter && (
+                      <Typography variant="caption" display="block" color="text.secondary">👤 {a.owners.recruiter}</Typography>
+                    )}
+                    {a.sla?.dueAt && (
+                      <Chip size="small" sx={{ mt: 0.5, height: 18, fontSize: 10 }} color={a.sla.overdueHours > 0 ? 'error' : 'default'} variant={a.sla.overdueHours > 0 ? 'filled' : 'outlined'}
+                        label={a.sla.overdueHours > 0 ? `⏰ ${a.sla.overdueHours}h overdue` : `due ${new Date(a.sla.dueAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}`} />
+                    )}
                     <Stack direction="row" spacing={0.5} sx={{ mt: 0.5 }} flexWrap="wrap" useFlexGap>
                       <Button
                         size="small"
@@ -208,7 +207,7 @@ export default function RequisitionDetailPage() {
                         → {prettyStatus(KANBAN_STAGES[Math.min(KANBAN_STAGES.indexOf(stage) + 1, KANBAN_STAGES.length - 1)])}
                       </Button>
                       {stage === 'SHORTLISTED' && (
-                        <Button size="small" sx={{ minWidth: 0, px: 1, fontSize: 10 }} onClick={(e) => { e.stopPropagation(); setIvFor(a.id || a._id); }}>
+                        <Button size="small" sx={{ minWidth: 0, px: 1, fontSize: 10 }} onClick={(e) => { e.stopPropagation(); setIvFor({ appId: a.id || a._id, app: a }); }}>
                           🗓️ Interview
                         </Button>
                       )}
@@ -218,7 +217,7 @@ export default function RequisitionDetailPage() {
                         </Button>
                       )}
                       {stage === 'SELECTED' && (
-                        <Button size="small" sx={{ minWidth: 0, px: 1, fontSize: 10 }} onClick={(e) => { e.stopPropagation(); setOfferFor(a.id || a._id); setOfferForm({ ...offerForm, designation: req.jobTitle }); }}>
+                        <Button size="small" sx={{ minWidth: 0, px: 1, fontSize: 10 }} onClick={(e) => { e.stopPropagation(); setOfferFor(a.id || a._id); }}>
                           📄 Offer
                         </Button>
                       )}
@@ -275,101 +274,18 @@ export default function RequisitionDetailPage() {
         </DialogActions>
       </Dialog>
 
-      {/* schedule interview */}
-      <Dialog open={!!ivFor} onClose={() => setIvFor(null)} maxWidth="sm" fullWidth>
-        <DialogTitle>Schedule interview</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} sx={{ mt: 1 }}>
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
-              <TextField label="Round #" type="number" value={ivForm.roundNumber} onChange={(e) => setIvForm({ ...ivForm, roundNumber: e.target.value })} />
-              <TextField label="Round name" value={ivForm.roundName} onChange={(e) => setIvForm({ ...ivForm, roundName: e.target.value })} fullWidth />
-            </Stack>
-            <TextField select label="Interviewer" value={ivForm.interviewerEmployeeId} onChange={(e) => setIvForm({ ...ivForm, interviewerEmployeeId: e.target.value })} fullWidth required>
-              {(people || []).map((p: any) => (
-                <MenuItem key={p.id} value={p.id}>{p.fullName} — {p.designation}</MenuItem>
-              ))}
-            </TextField>
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
-              <TextField
-                label="Date & time"
-                type="datetime-local"
-                value={ivForm.scheduledAt}
-                onChange={(e) => setIvForm({ ...ivForm, scheduledAt: e.target.value })}
-                InputLabelProps={{ shrink: true }}
-                fullWidth
-              />
-              <TextField select label="Mode" value={ivForm.mode} onChange={(e) => setIvForm({ ...ivForm, mode: e.target.value })}>
-                <MenuItem value="ONLINE">Online</MenuItem>
-                <MenuItem value="IN_PERSON">In person</MenuItem>
-              </TextField>
-            </Stack>
-            <TextField label="Meeting link / location" value={ivForm.meetingLinkOrLocation} onChange={(e) => setIvForm({ ...ivForm, meetingLinkOrLocation: e.target.value })} fullWidth />
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setIvFor(null)}>Cancel</Button>
-          <Button variant="contained" disabled={scheduleIv.isPending || !ivForm.interviewerEmployeeId || !ivForm.scheduledAt} onClick={() => scheduleIv.mutate()}>
-            Schedule
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* interview feedback */}
-      <Dialog open={!!fbFor} onClose={() => setFbFor(null)} maxWidth="sm" fullWidth>
-        <DialogTitle>Interview feedback — {fbFor?.candidate?.fullName} · {fbFor?.roundName}</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} sx={{ mt: 1 }}>
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
-              {(['technicalSkills', 'problemSolving', 'communication', 'relevantExperience', 'roleCompetency'] as const).map((k) => (
-                <TextField
-                  key={k}
-                  select
-                  label={prettyStatus(k)}
-                  value={fbForm[k]}
-                  onChange={(e) => setFbForm({ ...fbForm, [k]: e.target.value })}
-                  size="small"
-                >
-                  {[1, 2, 3, 4, 5].map((n) => <MenuItem key={n} value={String(n)}>{n}</MenuItem>)}
-                </TextField>
-              ))}
-            </Stack>
-            <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2}>
-              <TextField label="Strengths" value={fbForm.strengths} onChange={(e) => setFbForm({ ...fbForm, strengths: e.target.value })} fullWidth />
-              <TextField label="Concerns" value={fbForm.concerns} onChange={(e) => setFbForm({ ...fbForm, concerns: e.target.value })} fullWidth />
-            </Stack>
-            <TextField select label="Recommendation" value={fbForm.recommendation} onChange={(e) => setFbForm({ ...fbForm, recommendation: e.target.value })} fullWidth>
-              {['STRONG_HIRE', 'HIRE', 'HOLD', 'NO_HIRE'].map((r) => (
-                <MenuItem key={r} value={r}>{prettyStatus(r)}</MenuItem>
-              ))}
-            </TextField>
-            <TextField label="Detailed comments" multiline minRows={2} value={fbForm.comments} onChange={(e) => setFbForm({ ...fbForm, comments: e.target.value })} fullWidth />
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setFbFor(null)}>Cancel</Button>
-          <Button variant="contained" disabled={submitFb.isPending} onClick={() => submitFb.mutate()}>
-            Submit feedback
-          </Button>
-        </DialogActions>
-      </Dialog>
-
-      {/* offer */}
-      <Dialog open={!!offerFor} onClose={() => setOfferFor(null)} maxWidth="xs" fullWidth>
-        <DialogTitle>Create offer</DialogTitle>
-        <DialogContent>
-          <Stack spacing={2} sx={{ mt: 1 }}>
-            <TextField label="Annual CTC (₹)" type="number" value={offerForm.annualCtc} onChange={(e) => setOfferForm({ ...offerForm, annualCtc: e.target.value })} required />
-            <TextField label="Designation" value={offerForm.designation} onChange={(e) => setOfferForm({ ...offerForm, designation: e.target.value })} fullWidth />
-            <TextField label="Joining date" type="date" value={offerForm.joiningDate} onChange={(e) => setOfferForm({ ...offerForm, joiningDate: e.target.value })} InputLabelProps={{ shrink: true }} fullWidth />
-          </Stack>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setOfferFor(null)}>Cancel</Button>
-          <Button variant="contained" disabled={createOffer.isPending || !offerForm.annualCtc} onClick={() => createOffer.mutate()}>
-            Approve & send
-          </Button>
-        </DialogActions>
-      </Dialog>
+      {/* shared dialogs — same components as Talent Pool & Interview Calendar */}
+      {ivFor && (
+        <ScheduleInterviewDialog
+          applicationId={ivFor.appId}
+          planRound={nextPlanRoundFor(ivFor)}
+          onClose={() => setIvFor(null)}
+          onSaved={() => { setIvFor(null); invalidate(); }}
+        />
+      )}
+      {fbFor && <InterviewFeedbackDialog iv={fbFor} onClose={() => setFbFor(null)} onSaved={() => { setFbFor(null); invalidate(); }} />}
+      {offerFor && <OfferDialog applicationId={offerFor} jobTitle={req?.jobTitle} onClose={() => setOfferFor(null)} onSaved={() => { setOfferFor(null); invalidate(); }} />}
+      {profileFor && <CandidateProfileDrawer id={profileFor} onClose={() => setProfileFor(null)} onAddToRole={undefined} />}
     </Page>
   );
 }

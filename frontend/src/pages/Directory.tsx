@@ -27,6 +27,8 @@ import ManageAccountsIcon from '@mui/icons-material/ManageAccounts';
 import { api, apiError } from '../api/client';
 import { Page, StatusChip, fmtDate, Loading, prettyStatus, useFeedback } from '../components/ui';
 import { useAuth } from '../store/auth';
+import { EmployeeLeaveDrawer } from '../components/leave';
+import BeachAccessIcon from '@mui/icons-material/BeachAccess';
 
 export default function DirectoryPage() {
   const { user } = useAuth();
@@ -71,6 +73,7 @@ export default function DirectoryPage() {
   const [mgrFor, setMgrFor] = useState<any | null>(null);
   const [mgrForm, setMgrForm] = useState<any>({});
   const [historyFor, setHistoryFor] = useState<any | null>(null);
+  const [leaveFor, setLeaveFor] = useState<any | null>(null);
 
   const openEdit = async (row: any) => {
     const full = await api.get(`/employees/${row.id}`).then((r) => r.data);
@@ -253,6 +256,9 @@ export default function DirectoryPage() {
                 <Tooltip title="Change employment status"><IconButton size="small" onClick={() => { setStatusFor(p.row); setStatusForm({ ...statusForm, status: p.row.status === 'PROBATION' ? 'CONFIRMED' : 'NOTICE_PERIOD' }); }}><PublishedWithChangesIcon fontSize="small" /></IconButton></Tooltip>
                 <Tooltip title="Change reporting manager"><IconButton size="small" onClick={() => { setMgrFor(p.row); setMgrForm({ managerId: '' }); }}><ManageAccountsIcon fontSize="small" /></IconButton></Tooltip>
                 <Tooltip title="Audit history"><IconButton size="small" onClick={() => setHistoryFor(p.row)}><HistoryIcon fontSize="small" /></IconButton></Tooltip>
+                {(user?.roles || []).some((r: string) => ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'].includes(r)) && (
+                  <Tooltip title="Leave management"><IconButton size="small" onClick={() => setLeaveFor(p.row)}><BeachAccessIcon fontSize="small" /></IconButton></Tooltip>
+                )}
               </Stack>
             ),
           },
@@ -474,6 +480,7 @@ export default function DirectoryPage() {
           </Stack>
         </Box>
       </Drawer>
+          {leaveFor && <EmployeeLeaveDrawer employeeId={leaveFor.id} employeeName={leaveFor.fullName} onClose={() => setLeaveFor(null)} />}
     </Page>
   );
 }

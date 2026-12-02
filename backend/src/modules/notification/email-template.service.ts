@@ -115,6 +115,16 @@ ${cta('{{actionUrl}}', 'Open my documents')}`,
 ${cta('{{actionUrl}}', 'Review in approval inbox')}`,
   },
   {
+    templateKey: 'payslip_published',
+    name: 'Payslip Published',
+    subject: '💳 Your payslip for {{period}} is ready',
+    variables: ['employeeName', 'period', V.actionUrl],
+    html: `<p>Hi {{employeeName}},</p>
+<p>Your payslip for <strong>{{period}}</strong> has been published and is available in the Replaice Team portal.</p>
+<p style="color:#475569;font-size:13px">For security, the payslip itself is never attached to emails — sign in to preview or download your document.</p>
+${cta('{{actionUrl}}', 'View My Payslips')}`,
+  },
+  {
     templateKey: 'interview_invitation',
     name: 'Interview Invitation',
     subject: '🗓️ Interview: {{candidateName}} — {{roundName}} ({{scheduledAtText}})',

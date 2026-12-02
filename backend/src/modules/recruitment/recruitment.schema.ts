@@ -43,6 +43,26 @@ export class Requisition {
   @Prop() budgetApprovalStatus?: string;
   @Prop() jobDescriptionText?: string;
   @Prop() jdStorageKey?: string;
+  /** Stage-gated interview plan configured at requisition time. */
+  @Prop({
+    type: [{
+      roundNumber: Number,
+      roundName: String,
+      interviewerEmployeeId: String,
+      criteria: { type: [String], default: [] },
+      mandatory: { type: Boolean, default: true },
+      durationMinutes: { type: Number, default: 45 },
+    }],
+    default: [],
+  })
+  interviewPlan: {
+    roundNumber?: number;
+    roundName?: string;
+    interviewerEmployeeId?: string;
+    criteria?: string[];
+    mandatory?: boolean;
+    durationMinutes?: number;
+  }[];
   @Prop({ required: true, enum: REQ_STATES }) status: string;
   @Prop({ type: [{ byId: String, action: String, comment: String, at: Date }], default: [] })
   approvalHistory: { byId?: string; action?: string; comment?: string; at?: Date }[];

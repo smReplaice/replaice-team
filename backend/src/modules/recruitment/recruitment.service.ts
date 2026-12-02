@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import {
   APP_STAGES,
   APP_TERMINAL,
@@ -46,6 +47,14 @@ const REQ_TRANSITIONS: Record<string, string[]> = {
   CANCELLED: [],
 };
 
+/** Default stage SLA in hours — how long an actionable stage may sit idle before escalation. */
+const STAGE_SLA_HOURS: Record<string, number> = {
+  SOURCED: 48, APPLIED: 48, SCREENING: 48, SHORTLISTED: 48,
+  INTERVIEW_SCHEDULED: 72, INTERVIEW_IN_PROGRESS: 72, INTERVIEW_COMPLETED: 48,
+  SELECTED: 48, OFFER_APPROVAL: 24, OFFER_SENT: 72, OFFER_ACCEPTED: 72,
+  DOCUMENT_COLLECTION: 96, PRE_ONBOARDING: 96,
+};
+
 const isHR = (u: AuthUser) => u.roles.includes('HR_ADMIN') || u.roles.includes('SUPER_ADMIN');
 const isDirector = (u: AuthUser) => u.roles.includes('SUPER_ADMIN') || u.roles.includes('LEADERSHIP');
 
@@ -70,6 +79,8 @@ export class RecruitmentService {
   ) {}
 
   // ---------------- requisitions ----------------
+
+  /** HR-raised requirements are approved immediately; anything pending >24h is auto-approved. */
   async createRequisition(user: AuthUser, dto: any) {
     if (!user.employeeId) throw new ForbiddenException('No employee profile');
     if (!isHR(user) && !isDirector(user) && !user.roles.includes('MANAGER')) {
@@ -77,18 +88,140 @@ export class RecruitmentService {
     }
     const year = new Date().getUTCFullYear();
     const count = await this.reqs.countDocuments({ requisitionNumber: { $regex: `^REQ-${year}` } });
+    // HR requests skip the approval queue entirely (policy: HR-raised = auto-approved)
+    const autoApprove = isHR(user) && dto.submit !== false;
     const doc = await this.reqs.create({
       ...dto,
       requisitionNumber: `REQ-${year}-${String(count + 1).padStart(4, '0')}`,
       hiringManagerId: dto.hiringManagerId || user.employeeId,
       requestedById: user.employeeId,
-      status: 'DRAFT',
+      status: autoApprove ? 'APPROVED' : 'DRAFT',
+      approvalHistory: autoApprove
+        ? [{ byId: user.userId, action: 'AUTO_APPROVED', comment: 'HR-raised requirement — auto-approved', at: new Date() }]
+        : [],
     });
     await this.audit.log({
       actorId: user.userId, action: 'REQ.CREATED', entity: 'requisitions',
-      entityId: String(doc._id), after: { jobTitle: dto.jobTitle },
+      entityId: String(doc._id), after: { jobTitle: dto.jobTitle, autoApprove },
     });
-    return doc;
+    if (autoApprove) {
+      await this.audit.log({
+        actorId: user.userId, action: 'REQ.AUTO_APPROVED', entity: 'requisitions',
+        entityId: String(doc._id), after: { reason: 'HR-raised' },
+      });
+    }
+    return { ...doc.toObject(), id: String(doc._id), autoApproved: autoApprove };
+  }
+
+  /** Hourly sweep: requisitions awaiting approval for >24h are auto-approved. */
+  @Cron(CronExpression.EVERY_HOUR)
+  async autoApproveStaleRequisitions() {
+    const cutoff = new Date(Date.now() - 24 * 3600000);
+    const stale = await this.reqs.find({
+      status: { $in: ['SUBMITTED', 'PENDING_APPROVAL'] },
+      createdAt: { $lte: cutoff },
+    }).lean();
+    for (const r of stale as any[]) {
+      await this.reqs.updateOne(
+        { _id: r._id },
+        {
+          $set: { status: 'APPROVED' },
+          $push: { approvalHistory: { byId: null, action: 'AUTO_APPROVED', comment: 'No decision within 24 hours — auto-approved', at: new Date() } },
+        },
+      );
+      await this.audit.log({
+        actorId: undefined, action: 'REQ.AUTO_APPROVED', entity: 'requisitions',
+        entityId: String(r._id), after: { reason: '24h timeout' },
+      });
+      const reqEmp = await this.employees.findById(String(r.requestedById)).catch(() => null);
+      if (reqEmp?.userId) {
+        await this.queue.emit('req.auto_approved', `${String(r._id)}:${Date.now()}`, [
+          {
+            kind: 'inApp',
+            userId: reqEmp.userId,
+            title: `Hiring request ${r.requisitionNumber} auto-approved`,
+            message: `${r.jobTitle} — no decision within 24h; approved automatically. Open it to start sourcing.`,
+            category: 'APPROVALS',
+            actionUrl: `/recruitment/requisitions/${String(r._id)}`,
+            relatedEntityType: 'requisition',
+            relatedEntityId: String(r._id),
+          },
+        ]).catch(() => undefined);
+      }
+      this.logger.log(`auto-approved stale requisition ${r.requisitionNumber}`);
+    }
+  }
+
+  /** Daily escalation: notify owners of pipeline stages that blew their SLA. */
+  @Cron('0 9 * * *')
+  async escalateOverdueStages() {
+    const openReqs = await this.reqs.find({ status: { $in: ['OPEN', 'APPROVED', 'ON_HOLD'] } }).lean();
+    for (const reqDoc of openReqs as any[]) {
+      const enriched = await this.pipeline({ userId: 'system', employeeId: undefined, email: 'system', name: 'System', roles: ['SUPER_ADMIN'] } as AuthUser, String(reqDoc._id)).catch(() => []);
+      for (const item of enriched as any[]) {
+        if ((item.sla?.overdueHours || 0) < 24 || item.nextAction === 'NONE') continue;
+        const targets = new Set<string>();
+        if (item.owners?.recruiterId) targets.add(String(item.owners.recruiterId));
+        if (item.owners?.hiringManagerId) targets.add(String(item.owners.hiringManagerId));
+        for (const empId of targets) {
+          const emp: any = await this.employees.findById(empId).catch(() => null);
+          if (!emp?.userId) continue;
+          await this.queue.emit('pipeline.escalation', `${item.id}:${Date.now()}`, [
+            {
+              kind: 'inApp',
+              userId: emp.userId,
+              title: `⏰ Overdue: ${item.candidate?.fullName} — ${String(item.currentStage).replaceAll('_', ' ').toLowerCase()}`,
+              message: `${item.sla.overdueHours}h past SLA on ${reqDoc.jobTitle}. Next: ${item.sla.completionCriteria}`,
+              category: 'APPROVALS',
+              actionUrl: `/recruitment/requisitions/${String(reqDoc._id)}`,
+              relatedEntityType: 'candidate_application',
+              relatedEntityId: item.id,
+            },
+          ]).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  /** AI-generated structured JD (DeepSeek, deterministic template fallback). */
+  async generateJd(user: AuthUser, dto: { jobTitle: string; department?: string; requiredSkills?: string[]; minExperienceYears?: number; responsibilities?: string }) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    if (!dto?.jobTitle?.trim()) throw new BadRequestException('Job title is required');
+    const ai = await this.deepseekJson(
+      `You write job descriptions for a technology company. Return ONLY JSON: {"jd": "<full job description as plain text with these section headings on their own lines: About the role, Key responsibilities, Required qualifications and skills, Expected deliverables>"}. 250-400 words total. Use short paragraphs or bullet lines (starting with "•"). Never invent a company name or salary.`,
+      `Role: ${dto.jobTitle}. Department: ${dto.department || '—'}. Must-have skills: ${(dto.requiredSkills || []).join(', ') || '—'}. Minimum experience: ${dto.minExperienceYears ?? '—'} years. Extra context: ${dto.responsibilities || 'none'}.`,
+      1200,
+    );
+    if (ai?.jd && String(ai.jd).length > 200) return { jd: String(ai.jd), source: 'AI' };
+    const skills: string[] = (dto.requiredSkills || []).length ? dto.requiredSkills! : ['relevant domain skills'];
+    return {
+      source: 'TEMPLATE',
+      jd: `${dto.jobTitle}
+
+About the role
+Describe the role and its objectives, how it fits the ${dto.department || 'team'} and what success looks like.
+
+Key responsibilities
+• ${skills.slice(0, 3).join('\n• ')}
+• Collaborate with the team to plan, build and ship increments
+• Maintain quality, documentation and operational health
+
+Required qualifications and skills
+• ${dto.minExperienceYears ?? '2'}+ years of relevant experience
+• ${skills.join('\n• ')}
+
+Expected deliverables
+Define measurable outcomes for the first 90 days and beyond.`,
+    };
+  }
+
+  /** Extract text from an uploaded JD file (PDF/DOCX/TXT) into the editor. */
+  async extractJdFile(user: AuthUser, file: Express.Multer.File) {
+    if (!isHR(user) && !user.roles.includes('MANAGER') && !isDirector(user)) throw new ForbiddenException('Not authorized');
+    if (!file) throw new BadRequestException('No file uploaded');
+    const text = await this.extractResumeText(file.buffer, file.mimetype);
+    if (!text.trim()) throw new BadRequestException('Could not extract text from this file — paste the JD manually');
+    return { text: text.trim(), fileName: file.originalname };
   }
 
   async listRequisitions(user: AuthUser, status?: string) {
@@ -440,7 +573,13 @@ export class RecruitmentService {
     const versions = doc.resumeVersions || [];
     if (!versions.length) throw new NotFoundException('No resume on file');
     const v = versions[versionIndex != null ? Math.max(0, Math.min(versions.length - 1, Number(versionIndex))) : versions.length - 1];
-    const url = this.s3.storageAvailable() ? await this.s3.presignDownload(String(v.storageKey), 900) : null;
+    if (!this.s3.storageAvailable()) {
+      return { fileName: v.fileName, url: null, latest: versions.length - 1, total: versions.length, note: 'S3 storage is not configured' };
+    }
+    if (!(await this.s3.objectExists(String(v.storageKey)))) {
+      throw new NotFoundException(`Resume file is missing from storage (${v.fileName}) — please re-upload it`);
+    }
+    const url = await this.s3.presignDownload(String(v.storageKey), 900);
     return { fileName: v.fileName, url, latest: versions.length - 1, total: versions.length };
   }
 
@@ -512,6 +651,111 @@ export class RecruitmentService {
    * Bulk resume upload → S3 → text extraction → DeepSeek parsing → duplicate detection → candidate creation.
    * Returns a per-file result; duplicates get the resume attached to the existing profile instead.
    */
+  /**
+   * Normalize arbitrary DeepSeek output into schema-safe values. The model may
+   * return education/certifications as arrays of objects, numbers as strings,
+   * extra aliases etc. — everything is coerced or dropped here so a weird AI
+   * response can never fail the candidate write.
+   */
+  private sanitizeParsedResume(parsed: any): any {
+    if (!parsed || typeof parsed !== 'object') return null;
+    const str = (v: any): string | undefined => {
+      if (v == null) return undefined;
+      if (typeof v === 'string') return v.trim() || undefined;
+      if (typeof v === 'number') return String(v);
+      return undefined; // arrays/objects handled by dedicated mappers
+    };
+    const num = (v: any): number | undefined => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string') {
+        const m = v.replace(/,/g, '').match(/-?\d+(\.\d+)?/);
+        if (m) return parseFloat(m[0]);
+      }
+      return undefined;
+    };
+    const strArray = (v: any): string[] => {
+      if (Array.isArray(v)) {
+        return v
+          .map((x) => (typeof x === 'string' ? x.trim() : x && typeof x === 'object' ? str(x.name ?? x.skill ?? x.text) : '') ?? '')
+          .filter(Boolean)
+          .slice(0, 40) as string[];
+      }
+      if (typeof v === 'string' && v.trim()) return v.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+      return [];
+    };
+
+    // education: accept string OR array of objects → keep a readable string + structured history
+    const educationHistory: any[] = [];
+    const pushEdu = (e: any) => {
+      if (!e) return;
+      if (typeof e === 'string') {
+        if (e.trim()) educationHistory.push({ degree: e.trim(), institution: undefined, graduationYear: undefined });
+      } else if (typeof e === 'object') {
+        const degree = str(e.degree ?? e.program);
+        const institution = str(e.institution ?? e.school ?? e.college ?? e.university);
+        const graduationYear = str(e.year ?? e.graduationYear ?? e.graduationYear ?? e.graduation_date);
+        if (degree || institution) educationHistory.push({ degree, institution, graduationYear });
+      }
+    };
+    if (Array.isArray(parsed.education)) parsed.education.forEach(pushEdu);
+    else if (typeof parsed.education === 'string' && parsed.education.trim()) pushEdu(parsed.education);
+    if (Array.isArray(parsed.educationHistory)) parsed.educationHistory.forEach(pushEdu);
+    const education =
+      str(parsed.education) ||
+      educationHistory.map((h) => [h.degree, h.institution, h.graduationYear].filter(Boolean).join(', ')).join('; ') ||
+      undefined;
+
+    const employmentHistory = (Array.isArray(parsed.employmentHistory) ? parsed.employmentHistory : [])
+      .filter((h: any) => h && typeof h === 'object')
+      .map((h: any) => ({
+        company: str(h.company ?? h.organization),
+        designation: str(h.designation ?? h.title ?? h.role ?? h.position),
+        startDate: str(h.startDate ?? h.from),
+        endDate: str(h.endDate ?? h.to),
+        description: str(h.description ?? h.summary ?? h.highlights),
+      }))
+      .filter((h: any) => h.company || h.designation);
+
+    const linksRaw = parsed.links && typeof parsed.links === 'object' && !Array.isArray(parsed.links) ? parsed.links : {};
+    const links = {
+      linkedin: str(linksRaw.linkedin),
+      github: str(linksRaw.github),
+      portfolio: str(linksRaw.portfolio ?? linksRaw.website),
+    };
+
+    // deterministic experience fallback from employment dates (years, rounded to 1dp)
+    let totalExp = num(parsed.totalExperienceYears ?? parsed.experienceYears ?? parsed.yearsOfExperience);
+    if (totalExp == null && employmentHistory.length) {
+      const months = employmentHistory.reduce((sum: number, h: any) => {
+        const start = h.startDate ? new Date(h.startDate.length === 7 ? `${h.startDate}-01` : h.startDate) : null;
+        const end = h.endDate && h.endDate !== 'Present' ? new Date(h.endDate.length === 7 ? `${h.endDate}-01` : h.endDate) : new Date();
+        if (!start || isNaN(start.getTime()) || isNaN(end.getTime())) return sum;
+        return sum + Math.max(0, (end.getTime() - start.getTime()) / (30.44 * 86400000));
+      }, 0);
+      if (months >= 3) totalExp = Math.round((months / 12) * 10) / 10;
+    }
+
+    return {
+      fullName: str(parsed.fullName ?? parsed.name),
+      email: str(parsed.email)?.toLowerCase(),
+      phone: str(parsed.phone ?? parsed.phoneNumber ?? parsed.mobile),
+      location: str(parsed.location ?? parsed.city),
+      currentCompany: str(parsed.currentCompany ?? parsed.company),
+      currentDesignation: str(parsed.currentDesignation ?? parsed.designation ?? parsed.title),
+      totalExperienceYears: totalExp,
+      skills: strArray(parsed.skills),
+      education,
+      certifications: str(parsed.certifications) || strArray(parsed.certifications).join(', ') || undefined,
+      noticePeriodDays: num(parsed.noticePeriodDays ?? parsed.notice),
+      expectedCtc: num(parsed.expectedCtc ?? parsed.expectedSalary ?? parsed.expectedCtcLpa),
+      currentCtc: num(parsed.currentCtc ?? parsed.currentSalary),
+      links,
+      employmentHistory,
+      educationHistory,
+      aiSummary: str(parsed.aiSummary ?? parsed.summary),
+    };
+  }
+
   async uploadResumes(user: AuthUser, files: Express.Multer.File[]) {
     if (!isHR(user) && !user.roles.includes('MANAGER')) throw new ForbiddenException('HR or managers only');
     if (!files?.length) throw new BadRequestException('No files uploaded');
@@ -524,12 +768,14 @@ export class RecruitmentService {
         let parsed: any = null;
         if (text.length > 80) {
           parsed = await this.deepseekJson(
-            `You parse resumes into structured JSON for an ATS. Extract ONLY facts present in the text; use null for anything absent. Never invent data. Return JSON with keys: ${JSON.stringify(this.parseResumeSchema)}`,
+            `You parse resumes into structured JSON for an ATS. Keep it simple: every value must be a plain string, number, or array of strings — never nested objects. education = one readable string like "B.Tech, IIIT Bhopal, 2020". Extract ONLY facts present in the text; use null for anything absent. Return JSON with keys: ${JSON.stringify(this.parseResumeSchema)}`,
             `Resume text:\n"""${text}"""`,
           );
         }
-        const email = String(parsed?.email || '').toLowerCase().trim();
-        const phone = String(parsed?.phone || '').replace(/\D/g, '');
+        // whatever the model returned is coerced to schema-safe values (or dropped)
+        const clean = this.sanitizeParsedResume(parsed);
+        const email = clean?.email || '';
+        const phone = String(clean?.phone || '').replace(/\D/g, '');
         const dup = await this.candidates.findOne({
           $or: [...(email ? [{ email }] : []), ...(phone ? [{ phone }] : [])],
         });
@@ -537,61 +783,63 @@ export class RecruitmentService {
           fileName: file.originalname,
           storageKey: key,
           uploadedAt: new Date(),
-          parsedAt: parsed ? new Date() : undefined,
-          parseSource: parsed ? 'DEEPSEEK' : undefined,
+          parsedAt: clean ? new Date() : undefined,
+          parseSource: clean ? 'DEEPSEEK' : undefined,
         };
         if (dup) {
           dup.resumeVersions.push(resumeEntry);
-          if (parsed?.skills?.length) dup.skills = [...new Set([...(dup.skills || []), ...parsed.skills])].slice(0, 40);
+          if (clean?.skills?.length) dup.skills = [...new Set([...(dup.skills || []), ...clean.skills])].slice(0, 40);
           await dup.save();
           results.push({ fileName: file.originalname, status: 'DUPLICATE', existing: { id: String(dup._id), fullName: dup.fullName, email: dup.email } });
           continue;
         }
-        const num = (v: any): number | undefined => {
-          if (typeof v === 'number' && Number.isFinite(v)) return v;
-          if (typeof v === 'string') {
-            const m = v.replace(/,/g, '').match(/-?\d+(\.\d+)?/);
-            if (m) return parseFloat(m[0]);
-          }
-          return undefined;
-        };
-        // deterministic experience fallback from employment dates (years, rounded to 1dp)
-        const history = Array.isArray(parsed?.employmentHistory) ? parsed.employmentHistory : [];
-        let totalExp = num(parsed?.totalExperienceYears);
-        if (totalExp == null && history.length) {
-          const months = history.reduce((sum: number, h: any) => {
-            const start = h?.startDate ? new Date(h.startDate.length === 7 ? `${h.startDate}-01` : h.startDate) : null;
-            const end = h?.endDate && h.endDate !== 'Present' ? new Date(h.endDate.length === 7 ? `${h.endDate}-01` : h.endDate) : new Date();
-            if (!start || isNaN(start.getTime()) || isNaN(end.getTime())) return sum;
-            return sum + Math.max(0, (end.getTime() - start.getTime()) / (30.44 * 86400000));
-          }, 0);
-          if (months >= 3) totalExp = Math.round((months / 12) * 10) / 10;
+        const fallbackName = file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+        const sourceHistory = [{ sourceType: 'AI_RESUME_UPLOAD', sourceName: user.name, at: new Date(), notes: 'Uploaded via Talent Pool' }];
+        let doc;
+        try {
+          doc = await this.candidates.create({
+            fullName: clean?.fullName || fallbackName,
+            email: email || `unknown-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@resume.local`,
+            phone: clean?.phone,
+            location: clean?.location,
+            currentCompany: clean?.currentCompany,
+            currentDesignation: clean?.currentDesignation,
+            totalExperienceYears: clean?.totalExperienceYears,
+            skills: clean?.skills || [],
+            education: clean?.education,
+            certifications: clean?.certifications,
+            noticePeriodDays: clean?.noticePeriodDays,
+            expectedCtc: clean?.expectedCtc,
+            currentCtc: clean?.currentCtc,
+            links: clean?.links,
+            employmentHistory: clean?.employmentHistory || [],
+            educationHistory: clean?.educationHistory || [],
+            aiSummary: clean?.aiSummary,
+            parsedAt: clean ? new Date() : undefined,
+            resumeVersions: [resumeEntry],
+            sourceHistory,
+          });
+        } catch (e: any) {
+          // last-resort: AI output or data shape still rejected → create the minimal
+          // profile so the upload NEVER fails; HR completes it manually later.
+          this.logger.warn(`candidate create fallback for ${file.originalname}: ${e.message}`);
+          doc = await this.candidates.create({
+            fullName: clean?.fullName || fallbackName,
+            email: email || `unknown-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@resume.local`,
+            resumeVersions: [resumeEntry],
+            sourceHistory,
+            tags: ['needs-manual-review'],
+          });
+          results.push({
+            fileName: file.originalname,
+            status: 'CREATED_MANUAL_REVIEW',
+            candidate: { id: String(doc._id), fullName: doc.fullName, email: doc.email, note: 'AI fields dropped — complete manually; tagged “needs-manual-review”' },
+          });
+          continue;
         }
-        const doc = await this.candidates.create({
-          fullName: parsed?.fullName || file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '),
-          email: email || `unknown-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@resume.local`,
-          phone: parsed?.phone || undefined,
-          location: parsed?.location || undefined,
-          currentCompany: parsed?.currentCompany || undefined,
-          currentDesignation: parsed?.currentDesignation || undefined,
-          totalExperienceYears: totalExp,
-          skills: parsed?.skills || [],
-          education: parsed?.education || undefined,
-          certifications: parsed?.certifications || undefined,
-          noticePeriodDays: num(parsed?.noticePeriodDays),
-          expectedCtc: num(parsed?.expectedCtc),
-          currentCtc: num(parsed?.currentCtc),
-          links: parsed?.links || undefined,
-          employmentHistory: history,
-          educationHistory: [],
-          aiSummary: parsed?.aiSummary || undefined,
-          parsedAt: parsed ? new Date() : undefined,
-          resumeVersions: [resumeEntry],
-          sourceHistory: [{ sourceType: 'AI_RESUME_UPLOAD', sourceName: user.name, at: new Date(), notes: 'Uploaded via Talent Pool' }],
-        });
         results.push({
           fileName: file.originalname,
-          status: parsed ? 'CREATED_WITH_AI_PARSE' : 'CREATED_MANUAL_REVIEW',
+          status: clean ? 'CREATED_WITH_AI_PARSE' : 'CREATED_MANUAL_REVIEW',
           candidate: { id: String(doc._id), fullName: doc.fullName, email: doc.email, skills: doc.skills, aiSummary: doc.aiSummary },
         });
       } catch (e: any) {
@@ -796,16 +1044,69 @@ export class RecruitmentService {
   }
 
   async pipeline(user: AuthUser, requisitionId: string) {
-    const [apps, cands] = await Promise.all([
-      this.apps.find({ requisitionId }).lean(),
+    const req: any = await this.reqs.findById(requisitionId).lean();
+    if (!req) throw new NotFoundException('Requisition not found');
+    const apps = await this.apps.find({ requisitionId }).lean();
+    const [cands, ivs, recruiter] = await Promise.all([
       this.candidates.find({}).select('fullName email skills totalExperienceYears currentDesignation').lean(),
+      this.interviews.find({ applicationId: { $in: apps.map((a: any) => String(a._id)) } }).lean(),
+      req.recruiterId ? this.employees.findById(String(req.recruiterId)).catch(() => null) : Promise.resolve(null),
     ]);
     const byId = new Map(cands.map((c: any) => [String(c._id), c]));
-    return apps.map((a: any) => ({
-      ...a,
-      id: String(a._id),
-      candidate: byId.get(String(a.candidateId)) || { fullName: 'Unknown' },
-    }));
+    const plan = (req.interviewPlan || []).sort((a: any, b: any) => (a.roundNumber || 0) - (b.roundNumber || 0));
+    return apps.map((a: any) => {
+      const appId = String(a._id);
+      const myIvs = ivs.filter((i: any) => String(i.applicationId) === appId).sort((x: any, y: any) => (x.roundNumber || 0) - (y.roundNumber || 0));
+      const completedRounds = myIvs.filter((i: any) => i.status === 'COMPLETED').length;
+      const pendingFeedback = myIvs.filter((i: any) => i.status === 'FEEDBACK_PENDING').length;
+      const stage = String(a.currentStage);
+      // stage-gated next action — drives the workflow UI
+      let nextAction: string;
+      if (['SOURCED', 'APPLIED', 'SCREENING'].includes(stage)) nextAction = 'SCREEN_CANDIDATE';
+      else if (stage === 'SHORTLISTED') nextAction = 'SCHEDULE_INTERVIEW';
+      else if (stage === 'INTERVIEW_SCHEDULED') nextAction = pendingFeedback ? 'SUBMIT_FEEDBACK' : 'CONDUCT_INTERVIEW';
+      else if (stage === 'INTERVIEW_IN_PROGRESS') nextAction = 'CONDUCT_INTERVIEW';
+      else if (stage === 'INTERVIEW_COMPLETED') nextAction = completedRounds < plan.filter((p: any) => p.mandatory !== false).length ? 'SCHEDULE_NEXT_ROUND' : 'MAKE_DECISION';
+      else if (stage === 'SELECTED') nextAction = 'CREATE_OFFER';
+      else if (['OFFER_APPROVAL', 'OFFER_SENT'].includes(stage)) nextAction = 'TRACK_OFFER';
+      else if (stage === 'OFFER_ACCEPTED') nextAction = 'CONVERT_TO_EMPLOYEE';
+      else if (stage === 'PRE_ONBOARDING') nextAction = 'ONBOARDING_TRACKED';
+      else nextAction = 'NONE';
+      return {
+        ...a,
+        id: appId,
+        candidate: byId.get(String(a.candidateId)) || { fullName: 'Unknown' },
+        interviewProgress: { completedRounds, totalPlannedRounds: plan.length, pendingFeedback, lastInterviewAt: myIvs.length ? myIvs[myIvs.length - 1].scheduledAt : null },
+        nextAction,
+        owners: {
+          recruiter: (recruiter as any)?.fullName || null,
+          recruiterId: req.recruiterId || null,
+          hiringManagerId: req.hiringManagerId || null,
+        },
+        sla: (() => {
+          const hours = (req.stageSlaHours && req.stageSlaHours[stage]) ?? STAGE_SLA_HOURS[stage];
+          const lastEntry = (a.stageHistory || []).slice(-1)[0];
+          const enteredAt = lastEntry?.enteredAt ? new Date(lastEntry.enteredAt) : (a as any).updatedAt ? new Date((a as any).updatedAt) : null;
+          if (!hours || !enteredAt || ['JOINED', 'REJECTED', 'WITHDRAWN', 'OFFER_DECLINED', 'NO_SHOW'].includes(stage)) {
+            return { hours: null, dueAt: null, overdueHours: 0, completionCriteria: null };
+          }
+          const dueAt = new Date(enteredAt.getTime() + hours * 3600000);
+          const overdueHours = Math.max(0, Math.round((Date.now() - dueAt.getTime()) / 3600000));
+          const criteria: Record<string, string> = {
+            SCREEN_CANDIDATE: 'Review resume + screening call, then shortlist or reject',
+            SCHEDULE_INTERVIEW: 'Book round 1 with an assigned interviewer',
+            CONDUCT_INTERVIEW: 'Interview happens at the scheduled time',
+            SUBMIT_FEEDBACK: 'Interviewer submits structured feedback',
+            MAKE_DECISION: 'Proceed to next round or select/reject',
+            CREATE_OFFER: 'Offer drafted, approved and sent',
+            TRACK_OFFER: 'Candidate responds to the offer',
+            CONVERT_TO_EMPLOYEE: 'Onboarding case created',
+            ONBOARDING_TRACKED: 'Onboarding checklist completed',
+          };
+          return { hours, dueAt, overdueHours, completionCriteria: criteria[nextAction] || 'Advance or close this stage' };
+        })(),
+      };
+    });
   }
 
   async moveStage(user: AuthUser, applicationId: string, stage: string, note?: string) {

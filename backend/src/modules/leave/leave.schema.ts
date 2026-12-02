@@ -16,6 +16,25 @@ export class LeaveType {
   @Prop({ default: false }) allowNegativeBalance: boolean;
   @Prop() colorHex?: string;
   @Prop({ default: true }) active: boolean;
+  // ---- comprehensive policy configuration ----
+  @Prop() description?: string;
+  /** MONTHLY (accrualPerMonth) | ANNUAL (annualQuota upfront) | ATTENDANCE_BASED (qualifying days). */
+  @Prop({ default: 'MONTHLY', enum: ['MONTHLY', 'ANNUAL', 'ATTENDANCE_BASED'] }) accrualMethod: string;
+  /** Attendance-based: one day accrued per N qualifying workdays (PL: 20). */
+  @Prop({ default: 20 }) qualifyingDaysPerAccrualDay: number;
+  @Prop({ default: 0 }) minAdvanceNoticeDays: number;
+  /** Max separate leave occasions per calendar year (PL: 3). 0 = unlimited. */
+  @Prop({ default: 0 }) maxOccasionsPerYear: number;
+  /** Consecutive working days after which extra approval is required (PL: 5). */
+  @Prop({ default: 0 }) consecutiveDaysRequiringReview: number;
+  /** Consecutive sick days after which a medical certificate is mandatory (SL: 3). */
+  @Prop({ default: 0 }) medicalCertificateAfterDays: number;
+  @Prop({ default: 0 }) carryForwardLimit: number;
+  @Prop({ default: false }) encashmentEligible: boolean;
+  /** Legally protected leave (maternity, statutory ML…) — bypasses sandwich + notice restrictions. */
+  @Prop({ default: false }) statutoryProtected: boolean;
+  @Prop() effectiveDate?: string;
+  @Prop({ default: 1 }) version: number;
 }
 export type LeaveTypeDocument = HydratedDocument<LeaveType>;
 export const LeaveTypeSchema = SchemaFactory.createForClass(LeaveType);
@@ -72,3 +91,28 @@ export class LeaveLedgerEntry {
 export type LeaveLedgerEntryDocument = HydratedDocument<LeaveLedgerEntry>;
 export const LeaveLedgerEntrySchema = SchemaFactory.createForClass(LeaveLedgerEntry);
 LeaveLedgerEntrySchema.index({ employeeId: 1, leaveTypeId: 1 });
+
+/** Leave consumed before the HRMS existed — imported/reconciled by HR. */
+@Schema({ collection: 'historical_leave_entries', timestamps: true })
+export class HistoricalLeave {
+  @Prop({ required: true, index: true }) employeeId: string;
+  @Prop({ required: true }) leaveTypeId: string;
+  @Prop({ required: true }) startDate: string;
+  @Prop({ required: true }) endDate: string;
+  @Prop({ default: false }) halfDay: boolean;
+  @Prop({ required: true }) days: number;
+  @Prop({ default: true }) paid: boolean;
+  @Prop() reason?: string;
+  @Prop({ type: [String], default: [] }) documentKeys: string[];
+  @Prop() hrRemarks?: string;
+  @Prop() approvalReference?: string;
+  @Prop({ default: 'ACTIVE', enum: ['ACTIVE', 'REVERSED'] }) status: string;
+  @Prop({ type: Object }) reversal?: { reason: string; at: Date; byUserId: string };
+  /** idempotency: one entry per employee+type+range */
+  @Prop({ unique: true, sparse: true }) uniqueRef?: string;
+  @Prop() createdBy?: string;
+  @Prop() createdByName?: string;
+}
+export type HistoricalLeaveDocument = HydratedDocument<HistoricalLeave>;
+export const HistoricalLeaveSchema = SchemaFactory.createForClass(HistoricalLeave);
+HistoricalLeaveSchema.index({ employeeId: 1, status: 1 });

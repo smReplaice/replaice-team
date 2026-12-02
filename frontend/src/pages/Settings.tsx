@@ -4,6 +4,9 @@ import {
   Alert,
   Box,
   Button,
+  Chip,
+  LinearProgress,
+  Table, TableBody, TableCell, TableHead, TableRow, TableContainer,
   Card,
   CardContent,
   Dialog,
@@ -12,6 +15,7 @@ import {
   DialogTitle,
   FormControlLabel,
   MenuItem,
+  Paper,
   Stack,
   Switch,
   Tab,
@@ -71,6 +75,36 @@ export default function SettingsPage() {
   const { data: attPolicy } = useQuery({ queryKey: ['att-policy'], queryFn: () => api.get('/attendance/policy').then((r) => r.data) });
   const { data: wfhPolicy } = useQuery({ queryKey: ['wfh-policy'], queryFn: () => api.get('/wfh/policy').then((r) => r.data) });
   const { data: leaveTypes } = useQuery({ queryKey: ['leave-types'], queryFn: () => api.get('/leave/types').then((r) => r.data) });
+  const { data: leavePolicy } = useQuery({ queryKey: ['leave-policy'], queryFn: () => api.get('/leave/policy').then((r) => r.data) });
+  const [histPreview, setHistPreview] = useState<any>(null);
+  const queryClient2 = useQueryClient();
+  const { data: histEntries } = useQuery({
+    queryKey: ['historical-leave'],
+    queryFn: () => api.get('/leave/historical').then((r) => r.data),
+  });
+  const importPreview = useMutation({
+    mutationFn: (file: File) => {
+      const fd = new FormData();
+      fd.append('file', file);
+      return api.post('/leave/historical/preview-file', fd).then((r) => r.data);
+    },
+    onSuccess: (d) => { setHistPreview(d); feedback.show(`Preview ready — ${d.valid} valid of ${d.total}`); },
+    onError: (e) => feedback.show(apiError(e), true),
+  });
+  const importConfirm = useMutation({
+    mutationFn: (rows: any[]) => api.post('/leave/historical/confirm', { rows }).then((r) => r.data),
+    onSuccess: (d) => {
+      feedback.show(`Imported ${d.imported} historical entry(ies); ${d.skipped} skipped`);
+      setHistPreview(null);
+      queryClient2.invalidateQueries();
+    },
+    onError: (e) => feedback.show(apiError(e), true),
+  });
+  const reverseHist = useMutation({
+    mutationFn: ({ id, reason }: any) => api.post(`/leave/historical/${id}/reverse`, { reason }),
+    onSuccess: () => { feedback.show('Entry reversed — ledger credit posted'); queryClient2.invalidateQueries(); },
+    onError: (e) => feedback.show(apiError(e), true),
+  });
   const { data: categories } = useQuery({ queryKey: ['reimb-categories'], queryFn: () => api.get('/reimbursements/categories').then((r) => r.data) });
   const { data: locations } = useQuery({ queryKey: ['locations'], queryFn: () => api.get('/locations').then((r) => r.data) });
   const { data: policies } = useQuery({ queryKey: ['policies-admin'], queryFn: () => api.get('/policies').then((r) => r.data) });
@@ -104,6 +138,7 @@ export default function SettingsPage() {
       if (kind === 'attendance') return api.patch('/attendance/policy', patch);
       if (kind === 'wfh') return api.patch('/wfh/policy', patch);
       if (kind === 'leaveType') return api.patch(`/leave/types/${patch.id}`, patch.body);
+      if (kind === 'policy') return api.patch('/leave/policy', patch.body);
       if (kind === 'category') return api.patch(`/reimbursements/categories/${patch.id}`, patch.body);
       if (kind === 'location') return api.patch(`/locations/${patch.id}`, patch.body);
       throw new Error('unknown');
@@ -200,29 +235,148 @@ export default function SettingsPage() {
           )}
           {tab === 2 && (
             <Stack spacing={2}>
+              {/* -------- leave policy controls (sandwich, tiers, probation) -------- */}
+              {leavePolicy && (
+                <Stack spacing={2} sx={{ p: 2, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+                  <Typography variant="subtitle2" fontWeight={800}>Policy restrictions (sandwich · tiers · probation)</Typography>
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} flexWrap="wrap" useFlexGap>
+                    <FormControlLabel control={<Switch checked={!!leavePolicy.sandwichEnabled} onChange={(e) => save.mutate({ kind: 'policy', patch: { sandwichEnabled: e.target.checked } })} />} label="Sandwich leave enabled" />
+                    <FormControlLabel control={<Switch checked={!!leavePolicy.probationElAvailable} onChange={(e) => save.mutate({ kind: 'policy', patch: { probationElAvailable: e.target.checked } })} />} label="EL usable during probation" />
+                    <FormControlLabel control={<Switch checked={!!leavePolicy.sandwichAllowMixedElLwp} onChange={(e) => save.mutate({ kind: 'policy', patch: { sandwichAllowMixedElLwp: e.target.checked } })} />} label="Allow mixed EL/LWP sandwich" />
+                  </Stack>
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} flexWrap="wrap" useFlexGap>
+                    <TextField label="Sandwich applies to (codes, comma)" defaultValue={(leavePolicy.sandwichApplicableTypes || []).join(',')} size="small" sx={{ width: 260 }}
+                      onBlur={(e) => save.mutate({ kind: 'policy', patch: { sandwichApplicableTypes: e.target.value.split(',').map((x: string) => x.trim()).filter(Boolean) } })} />
+                    <TextField label="Exempt types (codes, comma)" defaultValue={(leavePolicy.sandwichExemptTypes || []).join(',')} size="small" sx={{ width: 260 }}
+                      onBlur={(e) => save.mutate({ kind: 'policy', patch: { sandwichExemptTypes: e.target.value.split(',').map((x: string) => x.trim()).filter(Boolean) } })} />
+                    <TextField label="Weekly-off days (0=Sun, 6=Sat)" defaultValue={(leavePolicy.weeklyOffDays || []).join(',')} size="small" sx={{ width: 240 }}
+                      onBlur={(e) => save.mutate({ kind: 'policy', patch: { weeklyOffDays: e.target.value.split(',').map((x) => Number(x.trim())).filter((n) => !isNaN(n)) } })} />
+                    <TextField select label="Insufficient balance" defaultValue={leavePolicy.insufficientBalanceBehavior} size="small" sx={{ width: 200 }}
+                      onChange={(e) => save.mutate({ kind: 'policy', patch: { insufficientBalanceBehavior: e.target.value } })}>
+                      {['REJECT', 'CONVERT_LWP', 'ALLOW_NEGATIVE'].map((o) => <MenuItem key={o} value={o}>{o.replaceAll('_', ' ')}</MenuItem>)}
+                    </TextField>
+                  </Stack>
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} flexWrap="wrap" useFlexGap>
+                    {(
+                      [
+                        ['Probation EL accrual / month', 'probationElAccrualPerMonth'],
+                        ['Confirmed EL accrual / month', 'confirmedElAccrualPerMonth'],
+                        ['Tier-2 max EL days / application', 'tier2MaxElDaysPerApplication'],
+                        ['Tier-2 min notice (days)', 'tier2MinNoticeDays'],
+                        ['Tier-3 min notice (days)', 'tier3MinNoticeDays'],
+                        ['Tier-3 max consecutive EL days', 'tier3MaxConsecutiveElDays'],
+                      ] as const
+                    ).map(([label, field]) => (
+                      <TextField key={field} label={label} type="number" size="small" defaultValue={leavePolicy[field] ?? 0} sx={{ width: 230 }}
+                        onBlur={(e) => save.mutate({ kind: 'policy', patch: { [field]: Number(e.target.value) } })} />
+                    ))}
+                  </Stack>
+                  <Typography variant="caption" color="text.secondary">Policy version {leavePolicy.version} · changes apply to future requests only — historical applications and earned balances are never modified retroactively.</Typography>
+                </Stack>
+              )}
               {(leaveTypes || []).map((t: any) => (
-                <Stack key={t.id} direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ xs: 'flex-start', sm: 'center' }}>
-                  <Typography variant="body2" sx={{ minWidth: 180, fontWeight: 600 }}>
-                    {t.name} ({t.code})
-                  </Typography>
-                  <TextField
-                    label="Accrual / month"
-                    type="number"
-                    defaultValue={t.accrualPerMonth}
-                    onBlur={(e) => save.mutate({ kind: 'leaveType', patch: { id: t.id, body: { accrualPerMonth: Number(e.target.value) } } })}
-                    sx={{ width: 150 }}
-                    size="small"
-                  />
-                  <TextField
-                    label="Annual quota"
-                    type="number"
-                    defaultValue={t.annualQuota}
-                    onBlur={(e) => save.mutate({ kind: 'leaveType', patch: { id: t.id, body: { annualQuota: Number(e.target.value) } } })}
-                    sx={{ width: 150 }}
-                    size="small"
-                  />
+                <Stack key={t.id} spacing={1.5} sx={{ p: 1.5, border: '1px solid', borderColor: 'divider', borderRadius: 2 }}>
+                  <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems={{ xs: 'flex-start', sm: 'center' }}>
+                    <Typography variant="body2" sx={{ minWidth: 200, fontWeight: 700 }}>
+                      {t.name} ({t.code}){t.statutoryProtected ? ' ⚖️' : ''}{t.paid === false ? ' · unpaid' : ''}
+                    </Typography>
+                    {(
+                      [
+                        ['Accrual method', 'accrualMethod', 'select', ['MONTHLY', 'ANNUAL', 'ATTENDANCE_BASED']],
+                        ['Accrual / month', 'accrualPerMonth', 'number', null],
+                        ['Annual quota', 'annualQuota', 'number', null],
+                        ['Qualifying days / accrual day', 'qualifyingDaysPerAccrualDay', 'number', null],
+                        ['Min advance notice (days)', 'minAdvanceNoticeDays', 'number', null],
+                        ['Max occasions / year', 'maxOccasionsPerYear', 'number', null],
+                        ['Consecutive days → HR review', 'consecutiveDaysRequiringReview', 'number', null],
+                        ['Medical cert after (days)', 'medicalCertificateAfterDays', 'number', null],
+                        ['Carry-forward limit', 'carryForwardLimit', 'number', null],
+                      ] as const
+                    ).map(([label, field, kind, options]) => (
+                      kind === 'select' ? (
+                        <TextField
+                          key={field} select label={label} defaultValue={t[field] || 'MONTHLY'} size="small"
+                          onChange={(e) => save.mutate({ kind: 'leaveType', patch: { id: t.id, body: { [field]: e.target.value } } })}
+                          sx={{ width: 200 }}
+                        >
+                          {(options as any).map((o: string) => <MenuItem key={o} value={o}>{o.replaceAll('_', ' ')}</MenuItem>)}
+                        </TextField>
+                      ) : (
+                        <TextField
+                          key={field} label={label} type="number" size="small" defaultValue={t[field] ?? 0}
+                          onBlur={(e) => save.mutate({ kind: 'leaveType', patch: { id: t.id, body: { [field]: Number(e.target.value) } } })}
+                          sx={{ width: 170 }}
+                        />
+                      )
+                    ))}
+                  </Stack>
+                  {t.description && <Typography variant="caption" color="text.secondary">{t.description}</Typography>}
                 </Stack>
               ))}
+
+              {/* -------- historical leave regularization -------- */}
+              <Typography variant="subtitle1" fontWeight={800} sx={{ mt: 2 }}>Historical leave import (pre-HRMS)</Typography>
+              <Alert severity="info" sx={{ borderRadius: 2 }}>
+                Excel/CSV columns: <b>employeeCode</b> (or employeeEmail), <b>leaveTypeCode</b>, <b>startDate</b>, <b>endDate</b> (YYYY-MM-DD),
+                <b> days</b>, halfDay (true/false), paid (true/false), reason, hrRemarks, approvalReference.
+                A preview shows matching, duplicates, validation errors and balance impact before anything is written.
+              </Alert>
+              <Button variant="contained" component="label" sx={{ alignSelf: 'flex-start', borderRadius: 2 }}>
+                Upload historical leave file
+                <input type="file" hidden accept=".xlsx,.csv" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) importPreview.mutate(f); }} />
+              </Button>
+              {importPreview.isPending && <LinearProgress sx={{ borderRadius: 1 }} />}
+              {histPreview && (
+                <Stack spacing={1}>
+                  <Stack direction="row" spacing={1}>
+                    <Chip label={`${histPreview.total} rows`} /><Chip color="success" label={`${histPreview.valid} valid`} />
+                    <Chip color="warning" label={`${histPreview.duplicates} duplicates`} /><Chip color="error" label={`${histPreview.errors} errors`} />
+                  </Stack>
+                  <TableContainer component={Paper} variant="outlined" sx={{ maxHeight: 320 }}>
+                    <Table size="small" stickyHeader>
+                      <TableHead><TableRow>
+                        {['Employee', 'Type', 'Dates', 'Days', 'Status', 'Issues'].map((h) => <TableCell key={h}><b>{h}</b></TableCell>)}
+                      </TableRow></TableHead>
+                      <TableBody>
+                        {histPreview.rows.slice(0, 100).map((r: any, i: number) => (
+                          <TableRow key={i}>
+                            <TableCell>{r.employeeName || r.raw?.employeeCode || '—'}</TableCell>
+                            <TableCell>{r.raw?.leaveTypeCode || '—'}</TableCell>
+                            <TableCell>{r.start} → {r.end}</TableCell>
+                            <TableCell>{r.days}</TableCell>
+                            <TableCell><Chip size="small" color={r.status === 'VALID' ? 'success' : r.status === 'ERROR' ? 'error' : 'warning'} label={r.status} /></TableCell>
+                            <TableCell style={{ fontSize: 12 }}>{r.issues?.join('; ') || '—'}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </TableContainer>
+                  {histPreview.valid > 0 && (
+                    <Button variant="contained" color="success" sx={{ alignSelf: 'flex-start', borderRadius: 2 }} disabled={importConfirm.isPending}
+                      onClick={() => importConfirm.mutate(histPreview.rows.filter((r: any) => r.status === 'VALID'))}>
+                      Import {histPreview.valid} valid row(s)
+                    </Button>
+                  )}
+                </Stack>
+              )}
+              {histEntries && (
+                <Stack spacing={1}>
+                  <Typography variant="subtitle2">Imported historical entries ({histEntries.length})</Typography>
+                  {histEntries.slice(0, 10).map((h: any) => (
+                    <Stack key={h.id} direction="row" spacing={1} alignItems="center">
+                      <Chip size="small" color={h.status === 'REVERSED' ? 'default' : 'primary'} label={h.leaveTypeCode} />
+                      <Typography variant="body2">{h.employeeName}: {h.startDate} → {h.endDate} ({h.days}d{h.paid ? '' : ', unpaid'})</Typography>
+                      {h.status === 'ACTIVE' && (
+                        <Button size="small" color="error" onClick={() => {
+                          const reason = window.prompt('Reversal justification (mandatory):');
+                          if (reason && reason.trim().length >= 5) reverseHist.mutate({ id: h.id, reason });
+                          else if (reason !== null) alert('Justification of at least 5 characters is required');
+                        }}>Reverse</Button>
+                      )}
+                    </Stack>
+                  ))}
+                </Stack>
+              )}
             </Stack>
           )}
           {tab === 3 && (

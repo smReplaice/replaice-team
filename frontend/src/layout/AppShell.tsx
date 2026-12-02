@@ -14,6 +14,8 @@ import LightbulbIcon from '@mui/icons-material/Lightbulb';
 import VerifiedUserIcon from '@mui/icons-material/VerifiedUser';
 import PersonRemoveIcon from '@mui/icons-material/PersonRemove';
 import ChecklistIcon from '@mui/icons-material/Checklist';
+import CreditCardIcon from '@mui/icons-material/CreditCard';
+import RequestQuoteIcon from '@mui/icons-material/RequestQuote';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
 import { useState } from 'react';
 import {
@@ -86,6 +88,7 @@ export const NAV: NavItem[] = [
   { to: '/dashboard', label: 'Dashboard', icon: <DashboardIcon />, group: 'My Workspace' },
   { to: '/team-vibes', label: 'Team Vibes', icon: <CelebrationIcon />, group: 'My Workspace' },
   { to: '/my-tasks', label: 'My Daily Tasks', icon: <ChecklistIcon />, group: 'My Workspace' },
+  { to: '/my-payslips', label: 'My Payslips', icon: <CreditCardIcon />, group: 'My Workspace' },
   { to: '/attendance', label: 'My Attendance', icon: <AttendanceIcon />, group: 'My Workspace' },
   { to: '/leave', label: 'Leave', icon: <LeaveIcon />, group: 'My Workspace' },
   { to: '/wfh', label: 'Work From Home', icon: <WfhIcon />, group: 'My Workspace' },
@@ -100,6 +103,7 @@ export const NAV: NavItem[] = [
   { to: '/directory', label: 'Employee Directory', icon: <DirectoryIcon />, roles: HR_OR_SUPER, group: 'Company' },
   { to: '/org', label: 'Org Chart', icon: <AccountTreeIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'], group: 'Company' },
   { to: '/approvals', label: 'Approval Inbox', icon: <ApprovalsIcon />, roles: ['MANAGER', 'HR_ADMIN', 'SUPER_ADMIN'], group: 'Management' },
+  { to: '/payslips', label: 'Payslip Management', icon: <RequestQuoteIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'], group: 'HR Operations' },
   { to: '/team', label: 'Team Dashboard', icon: <TeamIcon />, roles: ['MANAGER', 'HR_ADMIN', 'SUPER_ADMIN'], group: 'Management' },
   { to: '/team-work', label: 'Team Work Perf (APM)', icon: <AnalyticsIcon />, roles: ['MANAGER', 'HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'], group: 'Management' },
   { to: '/hr', label: 'HR Dashboard', icon: <SpaceDashboardIcon />, roles: HR_OR_SUPER, group: 'HR Operations' },

@@ -22,6 +22,17 @@ export class RecruitmentController {
     return this.svc.createRequisition(user, dto);
   }
 
+  @Post('requisitions/generate-jd')
+  generateJd(@CurrentUser() user: AuthUser, @Body() dto: any) {
+    return this.svc.generateJd(user, dto);
+  }
+
+  @Post('requisitions/extract-jd')
+  @UseInterceptors(FilesInterceptor('file', 1, { limits: { fileSize: 10 * 1024 * 1024 } }))
+  extractJd(@CurrentUser() user: AuthUser, @UploadedFiles() files: Express.Multer.File[]) {
+    return this.svc.extractJdFile(user, files?.[0]);
+  }
+
   @Get('requisitions')
   list(@CurrentUser() user: AuthUser, @Query('status') status?: string) {
     return this.svc.listRequisitions(user, status);
