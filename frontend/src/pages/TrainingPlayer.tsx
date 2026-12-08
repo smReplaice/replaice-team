@@ -35,6 +35,46 @@ export default function TrainingPlayerPage() {
     queryFn: () => api.get('/learning/my-trainings').then((r) => r.data.find((t: any) => t.assignmentId === assignmentId)),
   });
 
+  // ---- video mode ----
+  const ytId = training?.videoUrl ? (training.videoUrl.match(/(?:youtu\.be\/|v=|embed\/|shorts\/)([\w-]{11})/)?.[1] || null) : null;
+  const heartbeat = useMutation({
+    mutationFn: (pos: number) => api.post(`/learning/assignments/${assignmentId}/video-progress`, { positionSeconds: pos }).then((r) => r.data),
+    onSuccess: (d) => {
+      setVideoInfo(d);
+      if (d.meetsVideo && d.note?.includes('acknowledge')) setVideoAckReady(true);
+    },
+  });
+  const [videoInfo, setVideoInfo] = useState<any>(null);
+  const [videoAckReady, setVideoAckReady] = useState(false);
+  const videoPosRef = useRef(0);
+  useEffect(() => {
+    if (!ytId) return;
+    const handler = (event: MessageEvent) => {
+      if (String(event.origin) !== 'https://www.youtube.com') return;
+      try {
+        const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
+        if (data?.event === 'infoDelivery' && typeof data?.info?.currentTime === 'number') {
+          videoPosRef.current = data.info.currentTime;
+        }
+      } catch { /* not a YT message */ }
+    };
+    window.addEventListener('message', handler);
+    const iv = setInterval(() => heartbeat.mutate(Math.floor(videoPosRef.current)), 10000);
+    // ask YouTube to send current-time updates
+    const frame: any = document.getElementById('training-video-player');
+    frame?.contentWindow?.postMessage(JSON.stringify({ event: 'listening', channel: 'widget' }), '*');
+    return () => { window.removeEventListener('message', handler); clearInterval(iv); };
+  }, [ytId]);
+  const ackVideo = useMutation({
+    mutationFn: () => api.post(`/learning/assignments/${assignmentId}/acknowledge`).then((r) => r.data),
+    onSuccess: (d: any) => {
+      if (d?.certificateId !== undefined || d?.status === 'COMPLETED') { setDone(d); feedback.show('Training completed 🎉'); }
+      else feedback.show('Acknowledged — assessment (if any) unlocks next');
+      queryClient.invalidateQueries();
+    },
+    onError: (e: any) => feedback.show(apiError(e), true),
+  });
+
   // load a slide (backend enforces the lock)
   const loadSlide = useMutation({
     mutationFn: (n: number) => api.get(`/learning/assignments/${assignmentId}/slides/${n}`).then((r) => r.data),
@@ -101,6 +141,7 @@ export default function TrainingPlayerPage() {
   };
 
   const isLast = slide && current >= slide.totalSlides;
+  const isVideo = !!ytId && training?.contentType === 'VIDEO';
   const canNext = slide && viewTimer >= (slide.minViewSeconds || 0);
 
   if (done) {
@@ -121,6 +162,53 @@ export default function TrainingPlayerPage() {
             Back to My Learning
           </Button>
         </Card>
+      </Box>
+    );
+  }
+
+  if (isVideo) {
+    return (
+      <Box sx={{ minHeight: '100vh', display: 'flex', flexDirection: 'column', bgcolor: 'background.default' }}>
+        {feedback.node}
+        <Stack direction="row" alignItems="center" spacing={2} sx={{ p: 2, borderBottom: '1px solid', borderColor: 'divider' }}>
+          <Button startIcon={<ArrowBackIcon />} onClick={() => nav('/my-learning')} size="small">Save & exit</Button>
+          <Box sx={{ flex: 1 }}>
+            <Typography variant="subtitle1" fontWeight={700}>{training?.title || 'Training'}</Typography>
+            <LinearProgress
+              variant="determinate"
+              value={videoInfo?.requiredSeconds ? Math.min(100, Math.round((videoInfo.watchedSeconds / videoInfo.requiredSeconds) * 100)) : 100}
+              sx={{ mt: 0.5, height: 6, borderRadius: 4 }}
+            />
+          </Box>
+          <Typography variant="body2" color="text.secondary">
+            {videoInfo ? `${videoInfo.watchedSeconds}s / ${videoInfo.requiredSeconds || '—'}s watched` : 'Loading…'}
+          </Typography>
+        </Stack>
+        <Box sx={{ flex: 1, display: 'grid', placeItems: 'center', p: { xs: 1, md: 3 } }}>
+          <Stack spacing={2} sx={{ width: '100%', maxWidth: 960 }}>
+            <Box sx={{ position: 'relative', paddingTop: '56.25%', borderRadius: '16px', overflow: 'hidden', boxShadow: 4 }}>
+              <iframe
+                title="training-video"
+                id="training-video-player"
+                src={`https://www.youtube-nocookie.com/embed/${ytId}?enablejsapi=1&rel=0&modestbranding=1`}
+                style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', border: 0 }}
+                allow="autoplay; encrypted-media; picture-in-picture"
+                allowFullScreen
+              />
+            </Box>
+            {videoInfo && !videoInfo.meetsVideo && (
+              <Alert severity="info" sx={{ borderRadius: 2 }}>
+                Watch progress is tracked automatically — the training unlocks after {videoInfo.requiredSeconds}s of viewing
+                ({videoInfo.watchedSeconds}s done). Skipping ahead doesn't count.
+              </Alert>
+            )}
+            {videoInfo?.meetsVideo && (
+              <Button variant="contained" size="large" sx={{ alignSelf: 'center', borderRadius: 3 }} onClick={() => ackVideo.mutate()} disabled={ackVideo.isPending}>
+                {training?.requireAcknowledgment === false ? 'Mark complete' : 'I have watched this training — complete'}
+              </Button>
+            )}
+          </Stack>
+        </Box>
       </Box>
     );
   }

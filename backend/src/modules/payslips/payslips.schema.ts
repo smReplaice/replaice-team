@@ -13,6 +13,7 @@ export class Payslip {
   @Prop() employeeCode?: string;
   @Prop({ required: true }) year: number;
   @Prop({ required: true }) month: number; // 1-12
+  @Prop({ required: true }) periodKey: string; // YYYY-MM — convenience for period queries
   @Prop({ required: true }) fileName: string;
   @Prop({ required: true }) storageKey: string;
   @Prop() fileSize?: number;
@@ -32,6 +33,9 @@ export type PayslipDocument = HydratedDocument<Payslip>;
 export const PayslipSchema = SchemaFactory.createForClass(Payslip);
 PayslipSchema.index({ employeeId: 1, year: 1, month: 1, status: 1 });
 PayslipSchema.index({ employeeId: 1, year: 1, month: 1, version: -1 });
+/** one record per employee + payroll period + document version — concurrent duplicate uploads collide here */
+PayslipSchema.index({ employeeId: 1, year: 1, month: 1, version: 1 }, { unique: true });
+PayslipSchema.index({ periodKey: 1, status: 1 });
 
 /** Explicit payslip-management authorization — SUPER_ADMINs manage this list;
  *  role alone (HR_ADMIN / LEADERSHIP) does NOT grant payslip access. */

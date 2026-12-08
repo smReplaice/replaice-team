@@ -87,10 +87,22 @@ export class PayslipsController {
     return this.svc.replace(user, id, file, dto?.justification);
   }
 
+  @Post(':id/move-period')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  movePeriod(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { year: number; month: number; justification: string }) {
+    return this.svc.movePeriod(user, id, Number(dto.year), Number(dto.month), dto.justification);
+  }
+
   @Post(':id/unpublish')
   @Roles('HR_ADMIN', 'SUPER_ADMIN')
   unpublish(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { reason: string }) {
     return this.svc.unpublish(user, id, dto?.reason);
+  }
+
+  @Get('history/:employeeId')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  history(@CurrentUser() user: AuthUser, @Param('employeeId') employeeId: string) {
+    return this.svc.history(user, employeeId);
   }
 
   @Get('export')

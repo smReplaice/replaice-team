@@ -33,13 +33,18 @@ DocumentTemplateSchema.index({ type: 1, version: -1 });
 
 @Schema({ collection: 'generated_documents', timestamps: true })
 export class GeneratedDocument {
-  @Prop({ required: true }) templateId: string;
-  @Prop({ required: true }) type: string;
+  @Prop() templateId?: string; // absent for direct HR uploads
+  @Prop({ required: true }) type: string; // template type or HR_UPLOAD
   @Prop() employeeId?: string;
   @Prop() caseId?: string; // onboarding / offboarding case
   @Prop({ required: true }) title: string;
   @Prop({ required: true }) docxKey: string;
   @Prop({ required: true }) pdfKey: string;
+  /** Direct HR upload (single original file) — docxKey/pdfKey mirror fileKey for UI compatibility. */
+  @Prop() fileKey?: string;
+  @Prop() fileMime?: string;
+  @Prop() uploadedByName?: string;
+  @Prop() notes?: string;
   @Prop() version?: number;
 }
 export type GeneratedDocumentDocument = HydratedDocument<GeneratedDocument>;

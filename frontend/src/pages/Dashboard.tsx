@@ -73,6 +73,12 @@ export default function Dashboard() {
     queryKey: ['my-trainings'],
     queryFn: () => api.get('/learning/my-trainings').then((r) => r.data),
   });
+  const { data: pendingTraining } = useQuery({
+    queryKey: ['my-trainings-dash'],
+    queryFn: () => api.get('/learning/my-trainings').then((r) => r.data),
+  });
+  const openTrainings = (pendingTraining || []).filter((t: any) => t.status !== 'COMPLETED');
+  const overdueTrainings = openTrainings.filter((t: any) => t.status === 'OVERDUE');
   const { data: vibe } = useQuery({
     queryKey: ['daily-greeting'],
     queryFn: () => api.get('/team-vibes/daily-greeting').then((r) => r.data),
@@ -159,6 +165,31 @@ export default function Dashboard() {
           </Stack>
         </Alert>
       )}
+      {openTrainings.length > 0 && (
+        <Alert severity={overdueTrainings.length ? 'warning' : 'info'} sx={{ borderRadius: '16px' }} icon={false}>
+          <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems={{ sm: 'center' }}>
+            <Box sx={{ flex: 1 }}>
+              <Typography variant="body2" fontWeight={700}>
+                📚 {overdueTrainings.length ? `${overdueTrainings.length} overdue · ` : ''}{openTrainings.length - overdueTrainings.length} pending training{openTrainings.length - overdueTrainings.length === 1 ? '' : 's'}
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                {openTrainings.slice(0, 2).map((t: any) => t.title).join(' · ')}{openTrainings.length > 2 ? ` +${openTrainings.length - 2} more` : ''}
+              </Typography>
+            </Box>
+            {(overdueTrainings[0] || openTrainings[0]) && (
+              <Button
+                variant={overdueTrainings.length ? 'contained' : 'outlined'}
+                size="small"
+                sx={{ borderRadius: 2 }}
+                href={`#/my-learning/${(overdueTrainings[0] || openTrainings[0]).assignmentId}`}
+              >
+                {overdueTrainings[0] ? 'Start training' : (overdueTrainings[0] || openTrainings[0]).status === 'IN_PROGRESS' ? 'Resume training' : 'Start training'}
+              </Button>
+            )}
+          </Stack>
+        </Alert>
+      )}
+
       {/* AI daily vibe */}
       {vibe?.generationStatus === 'READY' && (
         <Card

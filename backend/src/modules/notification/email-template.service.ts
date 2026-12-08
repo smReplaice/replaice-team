@@ -115,6 +115,16 @@ ${cta('{{actionUrl}}', 'Open my documents')}`,
 ${cta('{{actionUrl}}', 'Review in approval inbox')}`,
   },
   {
+    templateKey: 'document_shared',
+    name: 'Document Shared',
+    subject: '📄 New document from HR: {{documentTitle}}',
+    variables: ['employeeName', 'documentTitle', V.actionUrl],
+    html: `<p>Hi {{employeeName}},</p>
+<p>HR has shared a new document with you: <strong>{{documentTitle}}</strong>.</p>
+<p style="color:#475569;font-size:13px">Sign in to the portal to view or download it — documents are never sent as email attachments.</p>
+${cta('{{actionUrl}}', 'Open My Documents')}`,
+  },
+  {
     templateKey: 'payslip_published',
     name: 'Payslip Published',
     subject: '💳 Your payslip for {{period}} is ready',

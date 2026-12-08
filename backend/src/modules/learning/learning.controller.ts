@@ -22,6 +22,9 @@ class CreateTrainingDto {
   @IsOptional() enableCertificate?: boolean;
   @IsOptional() estimatedMinutes?: number;
   @IsOptional() objectives?: string;
+  @IsOptional() @IsString() contentType?: string;
+  @IsOptional() @IsString() videoUrl?: string;
+  @IsOptional() videoMinWatchSeconds?: number;
 }
 
 class AssignDto {
@@ -42,6 +45,7 @@ export class LearningController {
 
   // ---------- program management ----------
   @Post('trainings')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateTrainingDto) {
     return this.svc.createProgram(user, dto as any);
   }
@@ -52,13 +56,14 @@ export class LearningController {
   }
 
   @Get('trainings/:id')
-  get(@Param('id') id: string) {
-    return this.svc.getProgram(id);
+  get(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    // correct answers are stripped for non-HR viewers
+    return this.svc.getProgram(id, user);
   }
 
   @Post('trainings/:id/upload')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 100 * 1024 * 1024 } }))
-  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP', 'MANAGER')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
   upload(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
@@ -74,14 +79,26 @@ export class LearningController {
     return this.svc.conversionStatus(id);
   }
 
+  @Post('trainings/:id/publish-video')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  publishVideo(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.publishVideo(user, id);
+  }
+
+  @Post('trainings/:id/remind')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  remind(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.remindPending(user, id);
+  }
+
   @Post('trainings/:id/publish')
-  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
   publish(@CurrentUser() user: AuthUser, @Param('id') id: string) {
     return this.svc.publish(user, id);
   }
 
   @Post('trainings/:id/assign')
-  @Roles('HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP', 'MANAGER')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
   assign(@CurrentUser() user: AuthUser, @Body() dto: AssignDto) {
     return this.svc.assign(user, dto as any);
   }
@@ -129,6 +146,11 @@ export class LearningController {
   @Get('assignments/:id/resume')
   resume(@CurrentUser() user: AuthUser, @Param('id') assignmentId: string) {
     return this.svc.resume(user, assignmentId);
+  }
+
+  @Post('assignments/:id/video-progress')
+  videoProgress(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { positionSeconds: number }) {
+    return this.svc.videoProgress(user, id, Number(dto?.positionSeconds || 0));
   }
 
   @Post('assignments/:id/acknowledge')

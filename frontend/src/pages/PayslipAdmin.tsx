@@ -15,6 +15,7 @@ import { useAuth } from '../store/auth';
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const pretty = (s?: string) => (s || '').replaceAll('_', ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
 const now = new Date();
+const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1); // default: last completed payroll month
 
 export default function PayslipAdminPage() {
   const feedback = useFeedback();
@@ -22,13 +23,14 @@ export default function PayslipAdminPage() {
   const bulkInput = useRef<HTMLInputElement>(null);
   const singleInput = useRef<HTMLInputElement>(null);
 
-  const [year, setYear] = useState(String(now.getFullYear()));
-  const [month, setMonth] = useState(String(now.getMonth() + 1));
+  const [year, setYear] = useState(String(prev.getFullYear()));
+  const [month, setMonth] = useState(String(prev.getMonth() + 1));
   const [search, setSearch] = useState('');
   const [employmentStatus, setEmploymentStatus] = useState('');
   const [bulkResult, setBulkResult] = useState<any | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [singleFor, setSingleFor] = useState<any | null>(null);
+  const [historyFor, setHistoryFor] = useState<any | null>(null);
 
   const params = { year, month, search: search || undefined, employmentStatus: employmentStatus || undefined };
 
@@ -56,6 +58,12 @@ export default function PayslipAdminPage() {
   const { data: rows, isLoading } = useQuery({
     queryKey: ['payslip-hr', params],
     queryFn: () => api.get('/payslips/hr', { params }).then((r) => r.data),
+  });
+
+  const { data: history } = useQuery({
+    queryKey: ['payslip-history', historyFor?.employeeId],
+    queryFn: () => api.get(`/payslips/history/${historyFor.employeeId}`).then((r) => r.data),
+    enabled: !!historyFor,
   });
 
   const invalidate = () => {
@@ -110,6 +118,11 @@ export default function PayslipAdminPage() {
     onError: (e) => feedback.show(apiError(e), true),
   });
 
+  const movePeriod = useMutation({
+    mutationFn: ({ id, year: y, month: m, reason }: any) => api.post(`/payslips/${id}/move-period`, { year: y, month: m, justification: reason }).then((r) => r.data),
+    onSuccess: (d) => { feedback.show(`Moved to ${d.year}-${String(d.month).padStart(2, '0')} as draft — review and publish`); invalidate(); },
+    onError: (e) => feedback.show(apiError(e), true),
+  });
   const exportXlsx = useMutation({
     mutationFn: () => api.get('/payslips/export', { params: { year, month } }).then((r) => r.data),
     onSuccess: (d) => { window.open(d.url, '_blank'); feedback.show(`Export ready (${d.count} rows)`); },
@@ -184,8 +197,10 @@ export default function PayslipAdminPage() {
           <Grid item xs={6} sm={4} md={2.4}><StatCard label="Eligible employees" value={dash?.totalEligibleEmployees ?? '—'} color="primary" /></Grid>
           <Grid item xs={6} sm={4} md={2.4}><StatCard label="Uploaded" value={dash?.uploadedPayslips ?? '—'} color="primary" /></Grid>
           <Grid item xs={6} sm={4} md={2.4}><StatCard label="Published" value={dash?.publishedPayslips ?? '—'} color="success" /></Grid>
-          <Grid item xs={6} sm={4} md={2.4}><StatCard label="Drafts" value={dash?.draftPayslips ?? '—'} color="warning" /></Grid>
-          <Grid item xs={6} sm={4} md={2.4}><StatCard label="Pending upload" value={dash?.pendingUploads ?? '—'} color="error" /></Grid>
+          <Grid item xs={6} sm={4} md={2}><StatCard label="Drafts" value={dash?.draftPayslips ?? '—'} color="warning" /></Grid>
+          <Grid item xs={6} sm={4} md={2}><StatCard label="Unpublished" value={dash?.unpublishedPayslips ?? '—'} color="error" /></Grid>
+          <Grid item xs={6} sm={4} md={2}><StatCard label="Pending upload" value={dash?.pendingUploads ?? '—'} color="error" /></Grid>
+          <Grid item xs={6} sm={4} md={2}><StatCard label="Completion" value={`${dash?.publicationCompletion ?? 0}%`} color="success" /></Grid>
         </Grid>
 
         {bulkUpload.isPending && <LinearProgress sx={{ borderRadius: 1 }} />}
@@ -255,9 +270,13 @@ export default function PayslipAdminPage() {
                         {r.payslipId && r.status === 'DRAFT' && (
                           <Button size="small" variant="contained" color="success" onClick={() => publish.mutate([r.payslipId])}>Publish</Button>
                         )}
+                        {r.payslipId && r.status === 'UNPUBLISHED' && (
+                          <Button size="small" variant="contained" color="success" onClick={() => publish.mutate([r.payslipId])}>Republish</Button>
+                        )}
                         {r.payslipId && (
                           <>
                             <Button size="small" startIcon={<PictureAsPdfIcon />} onClick={() => preview(r.payslipId)}>Preview</Button>
+                            <Button size="small" onClick={() => setHistoryFor(r)}>History</Button>
                             <Button size="small" onClick={() => {
                               const reason = window.prompt('Justification for replacing this payslip (mandatory):');
                               if (!reason || reason.trim().length < 5) return;
@@ -271,6 +290,16 @@ export default function PayslipAdminPage() {
                                 const reason = window.prompt('Reason for unpublishing (mandatory):');
                                 if (reason && reason.trim().length >= 5) unpublish.mutate({ id: r.payslipId, reason });
                               }}>Unpublish</Button>
+                            )}
+                            {r.payslipId && (
+                              <Button size="small" onClick={() => {
+                                const y = window.prompt('Move to which YEAR? (e.g. 2026)', String(year));
+                                if (!y) return;
+                                const m = window.prompt('Move to which MONTH? (1-12, e.g. 11 for November)');
+                                if (!m) return;
+                                const reason = window.prompt('Why is this payslip being moved to another period? (mandatory)');
+                                if (reason && reason.trim().length >= 5) movePeriod.mutate({ id: r.payslipId, year: Number(y), month: Number(m), reason });
+                              }}>Move period</Button>
                             )}
                           </>
                         )}
@@ -302,6 +331,40 @@ export default function PayslipAdminPage() {
           <DialogActions><Button onClick={() => setSingleFor(null)}>Close</Button></DialogActions>
         </Dialog>
       )}
+
+      {/* per-employee all-period history */}
+      <Dialog open={!!historyFor} onClose={() => setHistoryFor(null)} maxWidth="md" fullWidth>
+        <DialogTitle>Payslip history — {historyFor?.fullName}</DialogTitle>
+        <DialogContent>
+          {history?.employee && (
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              {history.employee.employeeCode} · {pretty(history.employee.status)} · {history.payslips.length} document(s) across all payroll periods
+            </Typography>
+          )}
+          <TableContainer component={Paper} variant="outlined" sx={{ borderRadius: 2, maxHeight: 420 }}>
+            <Table size="small" stickyHeader>
+              <TableHead><TableRow>{['Period', 'Version', 'Status', 'File', 'Uploaded', 'Published', 'Note'].map((h) => <TableCell key={h}><b>{h}</b></TableCell>)}</TableRow></TableHead>
+              <TableBody>
+                {(history?.payslips || []).map((h: any) => (
+                  <TableRow key={h.id}>
+                    <TableCell><b>{h.monthName} {h.year}</b></TableCell>
+                    <TableCell>v{h.version}</TableCell>
+                    <TableCell><StatusChip status={h.status} /></TableCell>
+                    <TableCell style={{ fontSize: 12 }}>{h.fileName}</TableCell>
+                    <TableCell style={{ fontSize: 12 }}>{h.uploadedAt ? new Date(h.uploadedAt).toLocaleDateString('en-IN') : '—'}{h.uploadedByName ? ` (${h.uploadedByName})` : ''}</TableCell>
+                    <TableCell style={{ fontSize: 12 }}>{h.publishedAt ? new Date(h.publishedAt).toLocaleDateString('en-IN') : '—'}</TableCell>
+                    <TableCell style={{ fontSize: 12 }}>{h.justification || (h.replacesPayslipId ? 'replacement' : '')}</TableCell>
+                  </TableRow>
+                ))}
+                {history && !history.payslips?.length && (
+                  <TableRow><TableCell colSpan={7}><Typography variant="body2" color="text.secondary">No payslips uploaded for this employee in any period.</Typography></TableCell></TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </TableContainer>
+        </DialogContent>
+        <DialogActions><Button onClick={() => setHistoryFor(null)}>Close</Button></DialogActions>
+      </Dialog>
 
       {/* preview drawer */}
       <Dialog open={!!previewUrl} onClose={() => setPreviewUrl(null)} maxWidth="lg" fullWidth>

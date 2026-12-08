@@ -1,5 +1,6 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
+import { randomBytes } from 'crypto';
 import { Model } from 'mongoose';
 import { Document, Packer, Paragraph, TextRun, HeadingLevel, AlignmentType } from 'docx';
 import PDFDocument from 'pdfkit';
@@ -10,6 +11,8 @@ import {
   GeneratedDocumentDocument,
 } from './document.schema';
 import { S3Service } from '../uploads/s3.service';
+import { Employee, EmployeeDocument } from '../employees/employee.schema';
+import { EmailQueueService } from '../notification/email-queue.service';
 
 const COMPANY_NAME = process.env.COMPANY_NAME || 'Replaice Technology Pvt Ltd';
 const PRODUCT_NAME = process.env.PRODUCT_NAME || 'Replaice Team';
@@ -160,7 +163,9 @@ export class DocumentsService {
   constructor(
     @InjectModel(DocumentTemplate.name) private templates: Model<DocumentTemplateDocument>,
     @InjectModel(GeneratedDocument.name) private generated: Model<GeneratedDocumentDocument>,
+    @InjectModel(Employee.name) private employees: Model<EmployeeDocument>,
     private s3: S3Service,
+    private queue: EmailQueueService,
   ) {}
 
   listTemplates() {
@@ -274,6 +279,73 @@ export class DocumentsService {
       );
       doc.end();
     });
+  }
+
+  /** HR uploads a finished document (PDF/DOCX) directly to an employee's My Documents. */
+  async uploadForEmployee(
+    user: any,
+    employeeId: string,
+    file: Express.Multer.File,
+    title: string,
+    notes?: string,
+  ) {
+    if (!user.roles?.includes('HR_ADMIN') && !user.roles?.includes('SUPER_ADMIN')) {
+      throw new ForbiddenException('HR only');
+    }
+    if (!file) throw new BadRequestException('No file uploaded');
+    const mimeOk = file.mimetype === 'application/pdf' ||
+      file.mimetype === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+      file.mimetype === 'application/msword';
+    if (!mimeOk) throw new BadRequestException('Only PDF and DOCX documents are supported');
+    if (file.size > 10 * 1024 * 1024) throw new BadRequestException('File exceeds 10MB');
+    const emp: any = await this.employees.findById(employeeId).catch(() => null);
+    const safe = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-80);
+    const key = `replaice-team/employee-docs/${employeeId}/${new Date().toISOString().slice(0, 10)}/${randomBytes(6).toString('hex')}-${safe}`;
+    await this.s3.putBuffer(key, file.buffer, file.mimetype);
+    const doc = await this.generated.create({
+      type: 'HR_UPLOAD',
+      employeeId,
+      title: title || file.originalname.replace(/\.[^.]+$/, ''),
+      docxKey: key, pdfKey: key, fileKey: key, fileMime: file.mimetype,
+      uploadedByName: user.name, notes,
+    });
+    // notify the employee (in-app + email; the document itself is never attached)
+    if (emp?.userId) {
+      await this.queue.emit('document.shared', `${String(doc._id)}:${Date.now()}`, [
+        {
+          kind: 'inApp',
+          userId: emp.userId,
+          title: `📄 New document from HR: ${doc.title}`,
+          message: 'Open My Documents to view or download it.',
+          category: 'HR_UPDATES',
+          actionUrl: '/documents',
+          relatedEntityType: 'generated_document',
+          relatedEntityId: String(doc._id),
+        },
+        {
+          kind: 'email',
+          templateKey: 'document_shared',
+          to: [{ email: emp.officialEmail || '', userId: String(emp.userId) }],
+          vars: { employeeName: emp.fullName, documentTitle: doc.title, actionUrl: `${process.env.APP_PUBLIC_URL || ''}/documents` },
+          relatedEntityType: 'generated_document',
+          relatedEntityId: String(doc._id),
+          category: 'HR_UPDATES',
+        },
+      ]).catch(() => undefined);
+    }
+    return { ...doc.toObject(), id: String(doc._id) };
+  }
+
+  /** HR retracts an uploaded document (removes the employee-visible record and the file). */
+  async retract(user: any, id: string) {
+    if (!user.roles?.includes('HR_ADMIN') && !user.roles?.includes('SUPER_ADMIN')) {
+      throw new ForbiddenException('HR only');
+    }
+    const doc = await this.generated.findById(id);
+    if (!doc) throw new NotFoundException('Document not found');
+    if (doc.fileKey) await this.s3.deleteObject(doc.fileKey);
+    await this.generated.deleteOne({ _id: id });
+    return { retracted: true };
   }
 
   /** Render a template for an entity, upload DOCX + PDF, record the generated docs. */

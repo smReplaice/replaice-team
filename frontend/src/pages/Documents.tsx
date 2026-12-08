@@ -34,12 +34,16 @@ export default function DocumentsPage() {
                 </Typography>
               </Stack>
               <Stack direction="row" spacing={1}>
-                <Button size="small" onClick={() => open(d.docxKey).catch(() => undefined)}>
-                  DOCX
-                </Button>
-                <Button size="small" variant="contained" onClick={() => open(d.pdfKey).catch(() => undefined)}>
-                  PDF
-                </Button>
+                {d.fileKey ? (
+                  <Button size="small" variant="contained" onClick={() => open(d.fileKey).catch(() => undefined)}>
+                    Open {d.fileMime === 'application/pdf' ? 'PDF' : 'DOCX'}
+                  </Button>
+                ) : (
+                  <>
+                    <Button size="small" onClick={() => open(d.docxKey).catch(() => undefined)}>DOCX</Button>
+                    <Button size="small" variant="contained" onClick={() => open(d.pdfKey).catch(() => undefined)}>PDF</Button>
+                  </>
+                )}
               </Stack>
             </Stack>
           </Card>

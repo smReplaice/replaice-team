@@ -26,6 +26,11 @@ export class TrainingProgram {
   @Prop({ default: 'DRAFT', enum: ['DRAFT', 'PROCESSING', 'READY', 'PUBLISHED', 'ARCHIVED', 'FAILED'] }) status: string;
   @Prop({ default: 0 }) currentVersion: number;
   @Prop({ default: 0 }) minViewSecondsPerSlide: number; // 0 = none
+  /** Video-based training (alternative to PPT slides). */
+  @Prop({ default: 'SLIDES', enum: ['SLIDES', 'VIDEO'] }) contentType: string;
+  @Prop() videoUrl?: string; // YouTube URL
+  /** Required cumulative watch seconds before the video training can complete. */
+  @Prop({ default: 0 }) videoMinWatchSeconds: number;
   @Prop({ default: true }) requireAcknowledgment: boolean;
   @Prop({ default: false }) enableCertificate: boolean;
   @Prop({ type: Object }) assessmentConfig?: {
@@ -109,6 +114,8 @@ export class TrainingProgress {
   @Prop() completedAt?: Date;
   @Prop() totalViewSeconds?: number;
   @Prop() acknowledgedAt?: Date;
+  @Prop({ default: 0 }) videoWatchedSeconds: number;
+  @Prop({ default: 0 }) videoPositionSeconds: number;
   @Prop() assessmentScore?: number;
   @Prop() assessmentAttempts?: number;
   @Prop() certificateId?: string;

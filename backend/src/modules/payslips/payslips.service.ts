@@ -42,6 +42,54 @@ export class PayslipsService {
     private audit: AuditService,
   ) {}
 
+  /** payslips/<employeeCode>/<year>/<mm>/v<n>.pdf — deterministic, version-isolated. */
+  private async nextVersion(employeeId: string, year: number, month: number): Promise<number> {
+    const prior = await this.payslips.findOne({ employeeId, year, month }).sort({ version: -1 });
+    return (prior?.version || 0) + 1;
+  }
+
+  private async putVersionedObject(employeeId: string, employeeCode: string, year: number, month: number, buffer: Buffer, fileName: string): Promise<string> {
+    const version = await this.nextVersion(employeeId, year, month);
+    const safe = fileName.replace(/^.*\./, '.').toLowerCase() || '.pdf';
+    const key = `replaice-team/payslips/${employeeCode}/${year}/${String(month).padStart(2, '0')}/v${version}${safe}`;
+    await this.s3.putBuffer(key, buffer, 'application/pdf');
+    return key;
+  }
+
+  /** Atomic draft creation — the (employee, period, version) unique index blocks concurrent duplicates. */
+  private async createVersionedDraft(
+    user: AuthUser, employeeId: string, employeeCode: string, year: number, month: number,
+    fileName: string, storageKey: string, fileSize: number, scanFlags: string[],
+  ) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const version = await this.nextVersion(employeeId, year, month);
+      try {
+        return await this.payslips.create({
+          employeeId, employeeCode, year, month, periodKey: `${year}-${String(month).padStart(2, '0')}`,
+          fileName, storageKey, fileSize, status: 'DRAFT', scanFlags, version,
+          uploadedByUserId: user.userId, uploadedByName: user.name, uploadedAt: new Date(),
+        });
+      } catch (e: any) {
+        if (e?.code !== 11000) throw e; // concurrent upload raced us to this version — retry with next
+      }
+    }
+    throw new BadRequestException('Concurrent upload conflict — retry');
+  }
+
+  /**
+   * Period eligibility: employed at any point during the payroll month.
+   * Joined on/before month end AND (still active OR exited on/after month start).
+   */
+  private async eligibleForPeriod(year: number, month: number) {
+    const start = new Date(Date.UTC(year, month - 1, 1));
+    const end = new Date(Date.UTC(year, month, 0, 23, 59, 59));
+    return this.employees.find({
+      joiningDate: { $lte: end },
+      $or: [{ exitDate: { $exists: false } }, { exitDate: '' as any }, { exitDate: null as any },
+            { status: { $nin: ['EXITED'] } }, { exitDate: { $gte: start.toISOString().slice(0, 10) } }],
+    }, { fullName: 1, employeeCode: 1, departmentId: 1, status: 1, userId: 1, exitDate: 1, joiningDate: 1 }).lean();
+  }
+
   /** List authorized payslip managers (SUPER_ADMIN only). */
   async listAccess(user: AuthUser) {
     if (!user.roles.includes('SUPER_ADMIN')) throw new ForbiddenException('Super Admin only');
@@ -125,40 +173,47 @@ export class PayslipsService {
 
   async dashboard(user: AuthUser, year: number, month: number) {
     await assertManager(this.grants, user);
-    const [eligible, docs] = await Promise.all([
-      this.employees.countDocuments({ status: { $in: ['PROBATION', 'CONFIRMED', 'NOTICE_PERIOD'] } }),
+    const [eligibleEmps, docs] = await Promise.all([
+      this.eligibleForPeriod(year, month),
       this.payslips.find({ year, month }).lean(),
     ]);
+    const eligible = eligibleEmps.length;
+    const employeesWithUpload = new Set(docs.filter((d: any) => ['DRAFT', 'PUBLISHED', 'UNPUBLISHED'].includes(d.status)).map((d: any) => String(d.employeeId)));
     const publishedEmployees = new Set(docs.filter((d: any) => d.status === 'PUBLISHED').map((d: any) => String(d.employeeId)));
     return {
       year, month, monthName: MONTHS[month - 1],
       totalEligibleEmployees: eligible,
-      uploadedPayslips: docs.length,
+      uploadedPayslips: employeesWithUpload.size,
       publishedPayslips: publishedEmployees.size,
       draftPayslips: docs.filter((d: any) => d.status === 'DRAFT').length,
-      pendingUploads: Math.max(0, eligible - new Set(docs.filter((d: any) => ['DRAFT', 'PUBLISHED'].includes(d.status)).map((d: any) => String(d.employeeId))).size),
+      unpublishedPayslips: docs.filter((d: any) => d.status === 'UNPUBLISHED').length,
+      // pending = eligible employees with NO payslip uploaded for THIS period (drafts count as uploaded)
+      pendingUploads: Math.max(0, eligible - employeesWithUpload.size),
+      publicationCompletion: eligible ? Math.round((publishedEmployees.size / eligible) * 100) : 0,
     };
   }
 
   async listForHr(user: AuthUser, q: { year: number; month: number; search?: string; departmentId?: string; employmentStatus?: string }) {
     await assertManager(this.grants, user);
-    const empFilter: any = { status: { $in: ['PROBATION', 'CONFIRMED', 'NOTICE_PERIOD', 'EXITED'] } };
+    const emps = await this.eligibleForPeriod(q.year, q.month);
+    const empFilter: any = { _id: { $in: emps.map((e: any) => e._id) } };
     if (q.search) empFilter.$or = [
       { fullName: { $regex: q.search, $options: 'i' } },
       { employeeCode: { $regex: q.search, $options: 'i' } },
     ];
     if (q.departmentId) empFilter.departmentId = q.departmentId;
     if (q.employmentStatus) empFilter.status = q.employmentStatus;
-    const emps = await this.employees.find(empFilter, { fullName: 1, employeeCode: 1, departmentId: 1, status: 1, userId: 1 }).sort({ fullName: 1 }).limit(500).lean();
-    const ids = emps.map((e: any) => String(e._id));
+    const filtered = await this.employees.find(empFilter, { fullName: 1, employeeCode: 1, departmentId: 1, status: 1, userId: 1, exitDate: 1 }).sort({ fullName: 1 }).limit(500).lean();
+    const ids = filtered.map((e: any) => String(e._id));
     const docs = await this.payslips.find({ year: q.year, month: q.month, employeeId: { $in: ids } }).sort({ version: -1 }).lean();
     const byEmp = new Map<string, any>();
     docs.forEach((d: any) => {
       const k = String(d.employeeId);
       const cur = byEmp.get(k);
-      if (!cur || (cur.status !== 'PUBLISHED' && d.status === 'PUBLISHED')) byEmp.set(k, d);
+      const rank = (s: string) => (s === 'PUBLISHED' ? 3 : s === 'UNPUBLISHED' ? 2 : s === 'DRAFT' ? 1 : 0);
+      if (!cur || rank(d.status) > rank(cur.status)) byEmp.set(k, d);
     });
-    return emps.map((e: any) => {
+    return filtered.map((e: any) => {
       const d = byEmp.get(String(e._id));
       return {
         employeeId: String(e._id), fullName: e.fullName, employeeCode: e.employeeCode, employmentStatus: e.status,
@@ -211,15 +266,9 @@ export class PayslipsService {
       }
       if (row.status === 'VALID' || row.status === 'DUPLICATE') {
         // store immediately as DRAFT — invisible to the employee until HR publishes (the confirmation step)
-        const key = this.s3.buildKey('payslips', item.name, `${year}-${String(month).padStart(2, '0')}-${row.employeeId}`);
-        await this.s3.putBuffer(key, item.buffer, 'application/pdf');
-        const prior = await this.payslips.findOne({ employeeId: row.employeeId, year, month }).sort({ version: -1 });
-        const doc = await this.payslips.create({
-          employeeId: row.employeeId, employeeCode: guess.code, year, month,
-          fileName: item.name, storageKey: key, fileSize: item.buffer.length, status: 'DRAFT',
-          scanFlags, version: (prior?.version || 0) + 1,
-          uploadedByUserId: user.userId, uploadedByName: user.name,
-        });
+        const emp: any = emps.find((e: any) => String(e._id) === row.employeeId);
+        const key = await this.putVersionedObject(row.employeeId, String(emp?.employeeCode || row.employeeId), year, month, item.buffer, item.name);
+        const doc = await this.createVersionedDraft(user, row.employeeId, String(emp?.employeeCode || ''), year, month, item.name, key, item.buffer.length, scanFlags);
         row.draftId = String(doc._id);
         row.status = row.status === 'DUPLICATE' ? 'DUPLICATE_DRAFTED' : 'DRAFTED';
       }
@@ -239,17 +288,10 @@ export class PayslipsService {
     }
     const emp: any = await this.employees.findById(employeeId);
     if (!emp) throw new NotFoundException('Employee not found');
-    const key = this.s3.buildKey('payslips', file.originalname, `${year}-${String(month).padStart(2, '0')}-${employeeId}`);
-    await this.s3.putBuffer(key, file.buffer, 'application/pdf');
-    const prior = await this.payslips.findOne({ employeeId, year, month }).sort({ version: -1 });
-    const doc = await this.payslips.create({
-      employeeId, employeeCode: emp.employeeCode, year, month,
-      fileName: file.originalname, storageKey: key, fileSize: file.size,
-      status: 'DRAFT', scanFlags, version: (prior?.version || 0) + 1,
-      uploadedByUserId: user.userId, uploadedByName: user.name,
-    });
-    await this.audit.log({ actorId: user.userId, action: 'PAYSLIP.UPLOADED', entity: 'payslips', entityId: String(doc._id), after: { employeeId, year, month } });
-    return { ...doc.toObject(), id: String(doc._id) };
+    const key = await this.putVersionedObject(employeeId, String(emp.employeeCode || employeeId), year, month, file.buffer, file.originalname);
+    const created = await this.createVersionedDraft(user, employeeId, emp.employeeCode, year, month, file.originalname, key, file.size, scanFlags);
+    await this.audit.log({ actorId: user.userId, action: 'PAYSLIP.UPLOADED', entity: 'payslips', entityId: String(created._id), after: { employeeId, year, month, version: created.version } });
+    return { ...created.toObject(), id: String(created._id) };
   }
 
   async publish(user: AuthUser, payslipIds: string[]) {
@@ -323,6 +365,58 @@ export class PayslipsService {
     if (!doc) throw new NotFoundException('Payslip not found');
     await this.audit.log({ actorId: user.userId, action: 'PAYSLIP.UNPUBLISHED', entity: 'payslips', entityId: payslipId, after: { reason } });
     return { id: String(doc._id), status: doc.status };
+  }
+
+  /** Reassign a payslip to the correct payroll period (HR, grant-gated, audited; returns to DRAFT for review). */
+  async movePeriod(user: AuthUser, payslipId: string, year: number, month: number, justification: string) {
+    await assertManager(this.grants, user);
+    if (!justification || justification.trim().length < 5) throw new BadRequestException('A justification is required to move a payslip to another period');
+    if (!year || !month || month < 1 || month > 12) throw new BadRequestException('A valid target year and month are required');
+    const doc = await this.payslips.findById(payslipId);
+    if (!doc) throw new NotFoundException('Payslip not found');
+    if (doc.year === year && doc.month === month) throw new BadRequestException('Payslip is already in that period');
+    const from = doc.periodKey;
+    const wasPublished = doc.status === 'PUBLISHED';
+    doc.year = year;
+    doc.month = month;
+    doc.periodKey = `${year}-${String(month).padStart(2, '0')}`;
+    doc.status = 'DRAFT'; // moved documents always return to draft for HR review before publishing
+    doc.justification = justification.trim();
+    await doc.save();
+    await this.audit.log({
+      actorId: user.userId, action: 'PAYSLIP.PERIOD_MOVED', entity: 'payslips', entityId: payslipId,
+      after: { from, to: doc.periodKey, justification, wasPublished },
+    });
+    return { id: String(doc._id), year, month, status: doc.status, note: 'Moved to draft in the new period — review and publish' };
+  }
+
+  /** All-period payslip history for one employee (HR, grant-gated). */
+  async history(user: AuthUser, employeeId: string) {
+    await assertManager(this.grants, user);
+    const rows = await this.payslips.find({ employeeId }).sort({ year: -1, month: -1, version: -1 }).lean();
+    const emp: any = await this.employees.findById(employeeId).catch(() => null);
+    return {
+      employee: emp ? { id: employeeId, fullName: emp.fullName, employeeCode: emp.employeeCode, status: emp.status } : null,
+      payslips: rows.map((r: any) => ({
+        id: String(r._id), year: r.year, month: r.month, periodKey: r.periodKey, monthName: MONTHS[r.month - 1],
+        fileName: r.fileName, version: r.version, status: r.status,
+        uploadedAt: r.uploadedAt || r.createdAt, uploadedByName: r.uploadedByName,
+        publishedAt: r.publishedAt, publishedByName: r.publishedByName,
+        unpublishedAt: r.unpublished?.at, justification: r.justification, replacesPayslipId: r.replacesPayslipId ? String(r.replacesPayslipId) : null,
+      })),
+    };
+  }
+
+  /** Idempotent backfill: set periodKey on legacy docs missing it (safe migration — no data rewritten). */
+  async onModuleInit() {
+    const missing = await this.payslips.countDocuments({ periodKey: { $exists: false } });
+    if (missing) {
+      await this.payslips.updateMany(
+        { periodKey: { $exists: false } },
+        [{ $set: { periodKey: { $concat: [{ $toString: '$year' }, '-', { $substrCP: [{ $toString: { $add: [100, '$month'] } }, 1, 2] }] } } }],
+      );
+      this.logger.log(`backfilled periodKey on ${missing} payslip documents`);
+    }
   }
 
   /** Monthly distribution export → xlsx → S3 → signed URL. */

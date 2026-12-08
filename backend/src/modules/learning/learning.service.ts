@@ -93,11 +93,26 @@ export class LearningService {
     });
   }
 
-  async getProgram(id: string) {
-    const doc = await this.programs.findById(id).lean();
+  async getProgram(id: string, viewer?: AuthUser) {
+    const doc: any = await this.programs.findById(id).lean();
     if (!doc) throw new NotFoundException('Training not found');
     const version = await this.versions.findOne({ trainingId: id }).sort({ version: -1 }).lean();
-    return { ...doc, id: String(doc._id), latestVersion: version ? { ...version, id: String(version._id) } : null };
+    const isManager = viewer && (viewer.roles.includes('HR_ADMIN') || viewer.roles.includes('SUPER_ADMIN'));
+    // employees must never see correct answers before submitting
+    const program = isManager
+      ? doc
+      : {
+          ...doc,
+          assessmentConfig: doc.assessmentConfig
+            ? {
+                ...doc.assessmentConfig,
+                questions: (doc.assessmentConfig.questions || []).map((q: any) => ({
+                  id: q.id, question: q.question, type: q.type, options: q.options,
+                })),
+              }
+            : undefined,
+        };
+    return { ...program, id: String(doc._id), latestVersion: version ? { ...version, id: String(version._id) } : null };
   }
 
   async updateProgram(user: AuthUser, id: string, patch: any) {
@@ -218,6 +233,60 @@ export class LearningService {
     const v = await this.versions.findOne({ trainingId }).sort({ version: -1 }).lean();
     if (!v) return { status: 'NO_VERSION' };
     return { status: v.status, totalSlides: v.totalSlides, error: v.processingError, versionId: String(v._id), version: v.version };
+  }
+
+  /** HR reminder to everyone with pending/overdue progress on a training. */
+  async remindPending(user: AuthUser, trainingId: string) {
+    if (!user.roles.includes('HR_ADMIN') && !user.roles.includes('SUPER_ADMIN')) throw new ForbiddenException('HR only');
+    const program = await this.programs.findById(trainingId);
+    if (!program) throw new NotFoundException('Training not found');
+    const pending = await this.progress.find({ trainingId, status: { $ne: 'COMPLETED' } }).lean();
+    const emps = await this.employees.findByIds(pending.map((p: any) => p.employeeId));
+    let sent = 0;
+    for (const emp of emps as any[]) {
+      if (!emp.userId) continue;
+      const pr = pending.find((x: any) => String(x.employeeId) === String(emp._id));
+      const asg = pr ? await this.assignments.findOne({ employeeId: String(emp._id), trainingId }) : null;
+      const overdue = !!(asg?.dueDate && String(asg.dueDate) < new Date().toISOString().slice(0, 10));
+      await this.queue.emit('training.reminder', `${trainingId}:${String(emp._id)}:${Date.now()}`, [
+        {
+          kind: 'inApp',
+          userId: String(emp.userId),
+          title: overdue ? '⏰ Overdue training reminder' : '📚 Training reminder',
+          message: `${program.title}${overdue ? ' is past its due date' : ' is still pending'} — please complete it`,
+          category: 'HR_UPDATES',
+          actionUrl: '/my-learning',
+          relatedEntityType: 'training',
+          relatedEntityId: trainingId,
+        },
+      ]).catch(() => undefined);
+      sent++;
+    }
+    await this.audit.log({ actorId: user.userId, action: 'TRAINING.REMINDED', entity: 'training_programs', entityId: trainingId, after: { sent } });
+    return { sent, pending: pending.length };
+  }
+
+  /** Publish a video-based training (no slides needed — a READY version is auto-created). */
+  async publishVideo(user: AuthUser, trainingId: string) {
+    const program = await this.programs.findById(trainingId);
+    if (!program) throw new NotFoundException('Training not found');
+    program.contentType = 'VIDEO';
+    if (!program.videoUrl) throw new BadRequestException('A YouTube video URL is required for video trainings');
+    if (!/^https:\/\/(www\.)?(youtube\.com|youtu\.be)\//.test(program.videoUrl)) {
+      throw new BadRequestException('Please provide a valid YouTube URL');
+    }
+    let version = await this.versions.findOne({ trainingId }).sort({ version: -1 });
+    if (!version || version.totalSlides > 0) {
+      version = await this.versions.create({ trainingId, version: (version?.version || 0) + 1, totalSlides: 0, status: 'READY', originalFileName: program.videoUrl });
+    } else {
+      version.status = 'READY';
+      await version.save();
+    }
+    program.currentVersion = version.version;
+    program.status = 'PUBLISHED';
+    await program.save();
+    await this.audit.log({ actorId: user.userId, action: 'TRAINING.PUBLISHED', entity: 'training_programs', entityId: trainingId, after: { contentType: 'VIDEO' } });
+    return program;
   }
 
   async publish(user: AuthUser, trainingId: string) {
@@ -419,6 +488,37 @@ export class LearningService {
     return progress;
   }
 
+  /** Video watch heartbeat — cumulative watched seconds, capped by real elapsed time. */
+  async videoProgress(user: AuthUser, assignmentId: string, positionSeconds: number) {
+    const assignment = await this.assignments.findById(assignmentId);
+    if (!assignment || assignment.employeeId !== user.employeeId) throw new ForbiddenException('Not your assignment');
+    const program: any = await this.programs.findById(assignment.trainingId).lean();
+    if (!program || program.contentType !== 'VIDEO') throw new BadRequestException('Not a video training');
+    const progress = await this.progress.findOne({ assignmentId });
+    if (!progress) throw new NotFoundException('Progress not found');
+    const now = Date.now();
+    const lastAt = progress.lastActivityAt ? progress.lastActivityAt.getTime() : now;
+    const wallClock = Math.max(0, (now - lastAt) / 1000) + 5; // +5s tolerance
+    const posDelta = Math.max(0, Math.round(positionSeconds) - (progress.videoPositionSeconds || 0));
+    const gained = Math.min(posDelta, Math.round(wallClock)); // can't watch faster than real time
+    progress.videoPositionSeconds = Math.max(progress.videoPositionSeconds || 0, Math.round(positionSeconds));
+    progress.videoWatchedSeconds = (progress.videoWatchedSeconds || 0) + gained;
+    progress.lastActivityAt = new Date();
+    if (progress.status === 'NOT_STARTED') { progress.status = 'IN_PROGRESS'; progress.startedAt = new Date(); }
+    await progress.save();
+    const required = program.videoMinWatchSeconds || 0;
+    const meetsVideo = !required || progress.videoWatchedSeconds >= required;
+    return {
+      watchedSeconds: progress.videoWatchedSeconds,
+      requiredSeconds: required,
+      meetsVideo,
+      status: progress.status,
+      note: meetsVideo
+        ? (program.requireAcknowledgment && !progress.acknowledgedAt ? 'Watch requirement met — acknowledge to finish' : 'Watch requirement met')
+        : `Watched ${progress.videoWatchedSeconds}s of ${required}s required`,
+    };
+  }
+
   async acknowledge(user: AuthUser, assignmentId: string) {
     const progress = await this.progress.findOne({ assignmentId });
     if (!progress || progress.employeeId !== user.employeeId) throw new NotFoundException();
@@ -431,6 +531,15 @@ export class LearningService {
     if (progress.status === 'PENDING_COMPLETION') {
       const needsAssess = program?.assessmentConfig?.enabled && progress.assessmentScore === undefined;
       if (!needsAssess) return this.finalizeCompletion(user, progress, assignment, program);
+    }
+    if (program?.contentType === 'VIDEO') {
+      // video flow: acknowledged + watch requirement met → complete now, or unlock assessment
+      const watchMet = !(program.videoMinWatchSeconds > 0) || (progress.videoWatchedSeconds || 0) >= program.videoMinWatchSeconds;
+      if (watchMet) {
+        const needsAssess = program.assessmentConfig?.enabled && progress.assessmentScore === undefined;
+        if (!needsAssess) return this.finalizeCompletion(user, progress, assignment, program);
+        return { ...progress.toObject(), assessmentUnlocked: true, note: 'Watch requirement met — complete the assessment to finish' };
+      }
     }
     return progress;
   }
@@ -457,7 +566,7 @@ export class LearningService {
     if (score >= passing) {
       progress.assessmentScore = score;
       await progress.save();
-      if (progress.status === 'PENDING_COMPLETION') {
+      if (progress.status === 'PENDING_COMPLETION' || program?.contentType === 'VIDEO') {
         const [assignment] = await Promise.all([this.assignments.findById(assignmentId)]);
         const needsAck = program?.requireAcknowledgment && !progress.acknowledgedAt;
         if (!needsAck) return this.finalizeCompletion(user, progress, assignment, program);
@@ -470,6 +579,9 @@ export class LearningService {
   }
 
   private async finalizeCompletion(user: AuthUser, progress: TrainingProgressDocument, assignment: any, program: any) {
+    if (program.contentType === 'VIDEO' && (program.videoMinWatchSeconds || 0) > 0) {
+      if ((progress.videoWatchedSeconds || 0) < program.videoMinWatchSeconds) return; // watch requirement not met
+    }
     progress.status = 'COMPLETED';
     progress.completedAt = new Date();
     const durationMin = progress.startedAt

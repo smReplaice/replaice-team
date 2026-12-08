@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { IsIn, IsOptional, IsString, MinLength } from 'class-validator';
 import { TEMPLATE_TYPES } from './document.schema';
@@ -43,6 +44,25 @@ export class DocumentsController {
   @Roles('HR_ADMIN', 'SUPER_ADMIN')
   updateTemplate(@Param('id') id: string, @Body() dto: UpdateTemplateDto) {
     return this.svc.updateTemplate(id, dto);
+  }
+
+  @Post('upload')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 12 * 1024 * 1024 } }))
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  upload(
+    @CurrentUser() user: AuthUser,
+    @UploadedFile() file: Express.Multer.File,
+    @Query('employeeId') employeeId: string,
+    @Query('title') title?: string,
+    @Query('notes') notes?: string,
+  ) {
+    return this.svc.uploadForEmployee(user, employeeId, file, title || '', notes);
+  }
+
+  @Delete('generated/:id')
+  @Roles('HR_ADMIN', 'SUPER_ADMIN')
+  retract(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.svc.retract(user, id);
   }
 
   @Get('generated')

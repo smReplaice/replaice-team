@@ -28,6 +28,8 @@ import { api, apiError } from '../api/client';
 import { Page, StatusChip, fmtDate, Loading, prettyStatus, useFeedback } from '../components/ui';
 import { useAuth } from '../store/auth';
 import { EmployeeLeaveDrawer } from '../components/leave';
+import { EmployeeDocumentsDrawer } from '../components/employeeDocuments';
+import FolderSharedIcon from '@mui/icons-material/FolderShared';
 import BeachAccessIcon from '@mui/icons-material/BeachAccess';
 
 export default function DirectoryPage() {
@@ -74,6 +76,7 @@ export default function DirectoryPage() {
   const [mgrForm, setMgrForm] = useState<any>({});
   const [historyFor, setHistoryFor] = useState<any | null>(null);
   const [leaveFor, setLeaveFor] = useState<any | null>(null);
+  const [docsFor, setDocsFor] = useState<any | null>(null);
 
   const openEdit = async (row: any) => {
     const full = await api.get(`/employees/${row.id}`).then((r) => r.data);
@@ -258,6 +261,9 @@ export default function DirectoryPage() {
                 <Tooltip title="Audit history"><IconButton size="small" onClick={() => setHistoryFor(p.row)}><HistoryIcon fontSize="small" /></IconButton></Tooltip>
                 {(user?.roles || []).some((r: string) => ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'].includes(r)) && (
                   <Tooltip title="Leave management"><IconButton size="small" onClick={() => setLeaveFor(p.row)}><BeachAccessIcon fontSize="small" /></IconButton></Tooltip>
+                )}
+                {(user?.roles || []).some((r: string) => ['HR_ADMIN', 'SUPER_ADMIN'].includes(r)) && (
+                  <Tooltip title="Share documents"><IconButton size="small" onClick={() => setDocsFor(p.row)}><FolderSharedIcon fontSize="small" /></IconButton></Tooltip>
                 )}
               </Stack>
             ),
@@ -481,6 +487,7 @@ export default function DirectoryPage() {
         </Box>
       </Drawer>
           {leaveFor && <EmployeeLeaveDrawer employeeId={leaveFor.id} employeeName={leaveFor.fullName} onClose={() => setLeaveFor(null)} />}
+      {docsFor && <EmployeeDocumentsDrawer employeeId={docsFor.id} employeeName={docsFor.fullName} onClose={() => setDocsFor(null)} />}
     </Page>
   );
 }

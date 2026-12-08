@@ -17,6 +17,7 @@ export default function MyPayslipsPage() {
   const feedback = useFeedback();
   const now = new Date();
   const [year, setYear] = useState<string>(String(now.getFullYear()));
+  const [month, setMonth] = useState<string>('');
   const [previewId, setPreviewId] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery({
@@ -76,9 +77,13 @@ export default function MyPayslipsPage() {
         )}
 
         <Stack direction="row" spacing={2} alignItems="center">
-          <TextField select label="Year" value={year} onChange={(e) => setYear(e.target.value)} sx={{ minWidth: 140 }} size="small">
+          <TextField select label="Year" value={year} onChange={(e) => { setYear(e.target.value); setMonth(''); }} sx={{ minWidth: 140 }} size="small">
             <MenuItem value="">All years</MenuItem>
             {years.map((y) => <MenuItem key={y} value={y}>{y}</MenuItem>)}
+          </TextField>
+          <TextField select label="Month" value={month} onChange={(e) => setMonth(e.target.value)} sx={{ minWidth: 150 }} size="small">
+            <MenuItem value="">All months</MenuItem>
+            {MONTHS.map((m, i) => <MenuItem key={m} value={i + 1}>{m}</MenuItem>)}
           </TextField>
         </Stack>
 
@@ -86,7 +91,7 @@ export default function MyPayslipsPage() {
           <Stack key={y} spacing={1.5}>
             <Typography variant="subtitle1" fontWeight={800}>{y}</Typography>
             <Grid container spacing={1.5}>
-              {data.grouped[y].map((p: any) => (
+              {data.grouped[y].filter((p: any) => !month || String(p.month) === month).map((p: any) => (
                 <Grid item xs={12} sm={6} md={4} lg={3} key={p.id}>
                   <Paper variant="outlined" sx={{ p: 2, borderRadius: 3 }}>
                     <Stack direction="row" spacing={1.5} alignItems="center">

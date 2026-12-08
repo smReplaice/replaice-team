@@ -118,7 +118,7 @@ export const NAV: NavItem[] = [
   { to: '/recruitment/interviews', label: 'Interview Calendar', icon: <CalendarMonthIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'MANAGER', 'LEADERSHIP'], group: 'Talent Acquisition' },
   { to: '/recruitment/talent-pool', label: 'Talent Pool', icon: <Groups2Icon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'], group: 'Talent Acquisition' },
   { to: '/my-learning', label: 'My Learning', icon: <SchoolIcon />, group: 'Learning & Development' },
-  { to: '/learning/trainings', label: 'Training Programs', icon: <LibraryBooksIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP', 'MANAGER'], group: 'Learning & Development' },
+  { to: '/learning/trainings', label: 'Training Programs', icon: <LibraryBooksIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN'], group: 'Learning & Development' },
   { to: '/assets', label: 'IT Assets', icon: <Inventory2Icon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'MANAGER'], group: 'HR Operations' },
   { to: '/offboarding', label: 'Offboarding', icon: <PersonRemoveIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP'], group: 'HR Operations' },
   { to: '/probation', label: 'Probation', icon: <VerifiedUserIcon />, roles: ['HR_ADMIN', 'SUPER_ADMIN', 'LEADERSHIP', 'MANAGER'], group: 'HR Operations' },

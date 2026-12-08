@@ -18,7 +18,7 @@ export default function TrainingAdminPage() {
   const feedback = useFeedback();
   const [tab, setTab] = useState('ALL');
   const [createOpen, setCreateOpen] = useState(false);
-  const [form, setForm] = useState({ title: '', category: 'OTHER', description: '', mandatory: false, minViewSecondsPerSlide: 0, requireAcknowledgment: true, enableCertificate: false, estimatedMinutes: 10 });
+  const [form, setForm] = useState({ title: '', category: 'OTHER', description: '', mandatory: false, minViewSecondsPerSlide: 0, requireAcknowledgment: true, enableCertificate: false, estimatedMinutes: 10, contentType: 'SLIDES', videoUrl: '', videoMinWatchSeconds: 0 });
   const [uploadFor, setUploadFor] = useState<any | null>(null);
   const [assignFor, setAssignFor] = useState<any | null>(null);
   const [assignForm, setAssignForm] = useState({ departmentId: 'ALL', dueDate: '', priority: 'NORMAL' });
@@ -65,8 +65,15 @@ export default function TrainingAdminPage() {
 
   const create = useMutation({
     mutationFn: () => api.post('/learning/trainings', form),
-    onSuccess: (r) => {
-      feedback.show('Training created — upload the presentation next');
+    onSuccess: async (r: any) => {
+      if (form.contentType === 'VIDEO') {
+        try {
+          await api.post(`/learning/trainings/${r.data?.id || r.data?._id}/publish-video`);
+          feedback.show('Video training created & published — assign it below');
+        } catch (e: any) { feedback.show(apiError(e), true); }
+      } else {
+        feedback.show('Training created — upload the presentation next');
+      }
       setCreateOpen(false);
       setUploadFor({ id: r.data.id || r.data._id, title: form.title });
       queryClient.invalidateQueries();
@@ -95,6 +102,11 @@ export default function TrainingAdminPage() {
     onError: (e) => feedback.show(apiError(e), true),
   });
 
+  const remind = useMutation({
+    mutationFn: (id: string) => api.post(`/learning/trainings/${id}/remind`).then((r) => r.data),
+    onSuccess: (d) => feedback.show(`Reminder sent to ${d.sent} employee(s) with pending training`),
+    onError: (e) => feedback.show(apiError(e), true),
+  });
   const assign = useMutation({
     mutationFn: () => {
       const mode = selectedEmps.length > 0 ? 'INDIVIDUAL' : assignForm.departmentId;
@@ -110,6 +122,7 @@ export default function TrainingAdminPage() {
     },
     onSuccess: (r) => {
       feedback.show(`Assigned to ${r.data.created} employees`);
+      void 0;
       setAssignFor(null);
       queryClient.invalidateQueries();
     },
@@ -186,9 +199,14 @@ export default function TrainingAdminPage() {
                         </Button>
                       )}
                       {t.status === 'PUBLISHED' && (
-                        <Button size="small" variant="contained" onClick={() => { setAssignFor(t); setSelectedEmps([]); setEmpQuery(''); setAssignForm({ departmentId: 'ALL', dueDate: '', priority: 'NORMAL' }); }}>
-                          Assign
-                        </Button>
+                        <>
+                          <Button size="small" variant="contained" onClick={() => { setAssignFor(t); setSelectedEmps([]); setEmpQuery(''); setAssignForm({ departmentId: 'ALL', dueDate: '', priority: 'NORMAL' }); }}>
+                            Assign
+                          </Button>
+                          <Button size="small" variant="outlined" onClick={() => remind.mutate(t.id)}>
+                            Remind
+                          </Button>
+                        </>
                       )}
                     </Stack>
                   </Stack>
@@ -228,6 +246,16 @@ export default function TrainingAdminPage() {
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setCreateOpen(false)}>Cancel</Button>
+          <TextField select label="Content type" value={form.contentType} onChange={(e) => setForm({ ...form, contentType: e.target.value })} fullWidth>
+            <MenuItem value="SLIDES">PowerPoint presentation</MenuItem>
+            <MenuItem value="VIDEO">YouTube video</MenuItem>
+          </TextField>
+          {form.contentType === 'VIDEO' && (
+            <>
+              <TextField label="YouTube URL" value={form.videoUrl} onChange={(e) => setForm({ ...form, videoUrl: e.target.value })} fullWidth placeholder="https://www.youtube.com/watch?v=…" />
+              <TextField label="Required watch time (seconds)" type="number" value={form.videoMinWatchSeconds} onChange={(e) => setForm({ ...form, videoMinWatchSeconds: Number(e.target.value) })} fullWidth helperText="Completion requires this much cumulative viewing — skipping ahead doesn't count" />
+            </>
+          )}
           <Button variant="contained" disabled={create.isPending || !form.title} onClick={() => create.mutate()}>
             Create & upload
           </Button>
